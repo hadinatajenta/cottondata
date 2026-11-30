@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod export;
 
 pub use diff::{
     compare_schema_snapshots, generate_migration_sql, snapshot_from_catalog, ColumnSnapshot,

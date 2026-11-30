@@ -10,3 +10,7 @@ cottondata-core.workspace = true
 cottondata-driver.workspace = true
 cottondata-sql.workspace = true
 lasso.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
