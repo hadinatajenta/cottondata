@@ -212,10 +212,11 @@ With [Inno Setup](https://jrsoftware.org/isinfo.php) installed, `iscc scripts\in
 - **SQL Console & Multi-Result Tabs**: line-numbered syntax-highlighted editor with **DataGrip-style Code Folding** (multi-line statements, clauses, CTEs, subqueries, `CASE`/`BEGIN` blocks, comments, `-- region`, hover scope guides, and inline preview pills), **live SQL error highlighting & 1-click Quick Fixes** (static linter + schema fuzzy suggestions + server error squiggles across all five engines), per-query **✓ / ✗ execution indicators** in the gutter and toolbar, **Find & Replace** (`Cmd/Ctrl+F` / `Cmd/Ctrl+H`) with live match highlights, line-editing shortcuts (`Cmd/Ctrl+/` comment, `Cmd/Ctrl+Shift+D` duplicate, `Alt+↑/↓` move lines), **Parameterized Queries** (`:user_id`, `?`) with a pre-run value dialog & per-query value memory, draggable horizontal splitter + expand toggle, **Run at cursor / selection** (`Cmd/Ctrl+Enter`), **Run all statements** (`Cmd/Ctrl+Shift+Enter`) into independent **Result 1 / Result 2 / …** sub-tabs, SQL formatter, schema-aware **autocomplete popup** at the caret (`↑/↓`, `Enter`/`Tab`, `Esc`, `Ctrl+Space`), and safety warnings for unqualified `UPDATE`/`DELETE`, `DROP`, and `TRUNCATE`.
 - **Auto-Limited Queries & Infinite Scroll**: unbounded `SELECT`s get a server-side row cap (100 by default; the toolbar `Limit` selector offers 50, 100, 200, 500, 1,000, or Unlimited) and the next batch loads as you scroll to the end. Click a column header to cycle sort `DESC → ASC → Default`, done in memory once every row is loaded and with a server-side `ORDER BY` otherwise.
 - **Searchable History & Saved Queries / Snippets**: filter execution history by SQL, server, schema, or status without overwriting active consoles; save reusable SQL snippets (`Cmd/Ctrl+Shift+S`) with **Global** or **per-server** scope, folders, and pin-to-top.
-- **Result Grid, Foreign Key Navigation & Vertical Record View**: aligned sticky header, drag-resizable columns (double-click divider to auto-fit), **Foreign Key Navigation** (`Cmd+Click` or right-click outbound FK cells to jump to referenced rows + right-click *Find referencing rows* for inbound child tables), server-side `WHERE` filter, `Cmd/Ctrl+Shift+F` instant in-memory row filter, right-click **Quick Filter** (`=` / `!=`), **View row as list** vertical drawer (column filter, hide NULLs, Pretty JSON, inline edit, copy JSON), **Compare 2 Rows** diff modal, and **Copy column as `IN (...)`**.
+- **Result Grid, Foreign Key Navigation & Vertical Record View**: aligned sticky header, drag-resizable columns (double-click divider to auto-fit), **Foreign Key Navigation** (`Cmd+Click` or right-click outbound FK cells to jump to referenced rows + right-click *Find referencing rows* for inbound child tables), server-side `WHERE` filter with schema-aware column suggestions (`Tab`/`Enter`), visible **Refresh** (`Cmd/Ctrl+R`) and a one-shot reload when returning to a table tab (no background polling), `Cmd/Ctrl+Shift+F` instant in-memory row filter, right-click **Quick Filter** (`=` / `!=`), **View row as list** vertical drawer (column filter, hide NULLs, Pretty JSON, inline edit, copy JSON), **Compare 2 Rows** diff modal, and **Copy column as `IN (...)`**.
 - **DataGrip-style Inline Cell Editing**: edit cells directly inside table tabs and single-table `SELECT` console results (`Double-click`, `Enter`, `F2`, or type-to-edit). Tracks original column names (`org_name`), supports `NULL`/`DEFAULT`, lazy-loads >4 KiB truncated cells, commits atomically (using `SAVEPOINT` inside open transactions), saves directly with `Cmd/Ctrl+S` on non-PROD while requiring **SQL Preview** on `PROD`, and protects staged edits with an **Unsaved Changes** dialog.
 - **Copy, Streaming Export & CSV/JSON Import**: select rows with click, `Cmd/Ctrl+click`, `Shift+click`, or `Cmd/Ctrl+A`; copy as TSV (`Cmd/Ctrl+C`), CSV, JSON, JSON Lines, or SQL `INSERT`. Export the current page or **stream entire tables / full query results** directly to disk with constant RAM, live progress, and Cancel support. Import **CSV / TSV / JSON / JSONL** files into any table via right-click with auto column mapping, full-file **Dry-Run validation**, and atomic batched transactional inserts.
 - **Table Structure Editor, Schema Compare & ER Diagram**: edit table columns, indexes, and foreign keys with live `ALTER TABLE` SQL preview; compare two schemas across servers (e.g., DEV vs STAGING) to inspect DDL diffs and generate migration scripts; explore interactive pan/zoom **ER Diagrams** per schema.
+- **Schema JSON Export for CottonAPI**: right-click a database or schema and choose **Export schema JSON…** to write a contract snapshot for the CottonAPI **Contracts** tab. Supports MySQL and SQL Server, with the same `SchemaSnapshot` format as `cottondata-cli schema`.
 - **Diagnostics**: `EXPLAIN` / `EXPLAIN ANALYZE` on MySQL and PostgreSQL-family servers, `EXPLAIN QUERY PLAN` on SQLite, SQL Server SHOWPLAN / STATISTICS XML, live processlist with kill, and server health metrics.
 - **Reliable Workspace Auto-Save & Sessions**: named workspace sessions automatically persist open console tabs, SQL drafts, editor layout, and connected servers (400 ms debounce, on query run, when the SQL editor loses focus, and on quit) and auto-reconnect on launch. Reopen accidentally closed tabs with `Cmd/Ctrl+Shift+T`.
 - **Memory Guardrail**: all result grids share a 16 MiB budget with least-recently-used eviction. The most recently used result is always kept, and an evicted tab must be run or reloaded to fetch its rows again.
@@ -263,7 +264,7 @@ With [Inno Setup](https://jrsoftware.org/isinfo.php) installed, `iscc scripts\in
 - Highlighting and completion follow MySQL rules on SQL Server and PostgreSQL-family connections (dollar-quoted bodies, `::` casts, and JSONB operators are understood by the statement splitter).
 - PostgreSQL and CockroachDB: one database per connection; switch databases by editing the connection (schemas inside the database are listed and switchable). CockroachDB `--cluster` routing options are not supported; use the cluster host name.
 - SQLite: changing a column's type, nullability, or default, and adding or dropping foreign keys, needs a manual table rebuild (the Table Structure Editor explains this instead of generating invalid SQL).
-- `cottondata-cli` connects to MySQL only.
+- `cottondata-cli` connects to MySQL and SQL Server. PostgreSQL, CockroachDB, and SQLite are GUI-only.
 
 ---
 
@@ -280,7 +281,7 @@ With [Inno Setup](https://jrsoftware.org/isinfo.php) installed, `iscc scripts\in
 
 | Environment variable | Used by | Purpose |
 |---|---|---|
-| `COTTONDATA_PASSWORD` | `cottondata-cli` | Password for `test`, `schemas`, and `query` |
+| `COTTONDATA_PASSWORD` | `cottondata-cli` | Password for `test`, `schemas`, `schema`, and `query` |
 | `COTTONDATA_MSSQL_HOST`, `COTTONDATA_MSSQL_PORT`, `COTTONDATA_MSSQL_USER`, `COTTONDATA_MSSQL_PASSWORD`, `COTTONDATA_MSSQL_DATABASE` | `cargo test -p cottondata-mssql --test live_server` | Optional read-only test against a real SQL Server; skipped when unset |
 | `COTTONDATA_PG_HOST`, `COTTONDATA_PG_PORT`, `COTTONDATA_PG_USER`, `COTTONDATA_PG_PASSWORD`, `COTTONDATA_PG_DATABASE`, `COTTONDATA_PG_ENGINE=cockroach` | `cargo test -p cottondata-postgres --test live_server` | Optional full round trip (creates and drops a temporary schema) against PostgreSQL or CockroachDB; skipped when unset |
 
@@ -291,17 +292,20 @@ With [Inno Setup](https://jrsoftware.org/isinfo.php) installed, `iscc scripts\in
 ```bash
 cottondata-cli doctor
 cottondata-cli servers add local-db 127.0.0.1:3306 root myapp --dev --ro
+cottondata-cli servers add mssql-crm db.example.com sa CRM --engine mssql --staging --ro
 cottondata-cli servers list
 COTTONDATA_PASSWORD=secret cottondata-cli test local-db
 COTTONDATA_PASSWORD=secret cottondata-cli schemas local-db
+COTTONDATA_PASSWORD=secret cottondata-cli schema local-db --database myapp --detail --out myapp.schema.json
 COTTONDATA_PASSWORD=secret cottondata-cli query local-db "SELECT NOW()" --limit 500 --format csv
 cottondata-cli servers remove local-db
 ```
 
 | Command | Options |
 |---|---|
-| `servers add <name> <host:port> <user> [schema]` | `--prod`, `--staging`, `--dev` (environment tag), `--ro` (Read-Only Guard), `--tls-disabled`, `--tls-required` |
+| `servers add <name> <host[:port]> <user> [schema]` | `--engine mysql\|mssql` (default `mysql`), `--prod`, `--staging`, `--dev` (environment tag), `--ro` (Read-Only Guard), `--tls-disabled`, `--tls-required` |
 | `servers remove <name-or-slot>` | none |
+| `schema <server>` | `--database <name>` (or `--schema`), `--detail` (indexes and foreign keys), `--format json\|text`, `--out <path>` |
 | `query <server> <sql>` | `--limit N` (default `500`), `--format csv\|jsonl\|json\|sql` (default `csv`) |
 
 Full usage: `cottondata-cli help`.
@@ -338,7 +342,7 @@ crates/
 ├── sql/         # Lexer, statement splitter, safety linter, completion, formatter, query parameters, paging, DDL and edit builders
 ├── grid/        # Columnar result pages, staged edits, CSV/TSV/JSON/SQL export, CSV/TSV/JSON/JSONL import
 ├── storage/     # Server profiles, sessions, query history, saved snippets, macOS Keychain
-├── cli/         # cottondata-cli (MySQL only)
+├── cli/         # cottondata-cli (MySQL + SQL Server)
 └── desktop/     # CottonData GUI (eframe/egui) and in-app updater
 ```
 

@@ -2,6 +2,18 @@
 
 All notable changes to CottonData are documented in this file.
 
+## [0.13.0] — 2026-11-30
+
+### Added
+- **Data Grid Refresh Controls**: visible **Refresh** button at the left of the table Data Grid toolbar (`Cmd/Ctrl+R`), safe reload of the current filter, sort, and page with the existing unsaved-change guard, and a one-shot automatic reload when returning to a table tab or app window after two seconds. No background polling or fixed five-second refresh.
+- **WHERE Column Autocomplete**: schema-aware column suggestions in the table Data Grid `WHERE` bar, including all columns after a space or operator, `Tab`/`Enter` to accept, `Esc` to dismiss, caret-aware insertion, and suppression inside string literals and comments.
+- **Schema JSON Export for CottonAPI**: right-click a database or schema and choose **Export schema JSON…** to write a `SchemaSnapshot` contract for the CottonAPI Contracts tab. Supports MySQL and SQL Server.
+- **CLI SQL Server Support & Schema Export**: `cottondata-cli` now connects to SQL Server (`--engine mssql`), and `schema <server>` exports a schema snapshot with optional `--detail`, `--format json|text`, and `--out <path>`.
+
+### Fixed
+- Table page reloads preserve manually resized column widths when the column set is unchanged.
+- Activation-triggered table reloads no longer add duplicate query history entries.
+
 ## [0.12.1] — 2026-11-27
 
 ### Fixed
