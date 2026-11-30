@@ -5,7 +5,8 @@ use crate::column_glyph::column_type_glyph;
 use crate::theme::{Palette, RADIUS_CONTROL};
 use crate::ui_kit::{busy_indicator, caption, ghost_button, icon, icon_button, icon_text, tree_toggle_icon};
 use crate::worker::SlotCmd;
-use cottondata_core::ServerSlotId;
+use cottondata_core::{DatabaseEngine, ServerSlotId};
+use cottondata_introspect::export::schema_snapshot;
 use cottondata_introspect::{SchemaCatalog, SchemaEntry, TableEntry, TableKind};
 use eframe::egui::{
     self, collapsing_header::CollapsingState, CornerRadius, FontFamily, FontId, RichText, Sense,
@@ -21,6 +22,7 @@ pub(super) struct NavigatorRequests {
     pub(super) import_table: Option<(String, String)>,
     pub(super) compare_schema: Option<String>,
     pub(super) open_er_diagram: Option<String>,
+    pub(super) export_schema: Option<String>,
     pub(super) generate_select: Option<(String, String)>,
     pub(super) copy_text: Option<String>,
 }
@@ -35,6 +37,7 @@ impl NavigatorRequests {
             && self.import_table.is_none()
             && self.compare_schema.is_none()
             && self.open_er_diagram.is_none()
+            && self.export_schema.is_none()
             && self.generate_select.is_none()
             && self.copy_text.is_none()
     }
@@ -156,6 +159,9 @@ impl CottonDataApp {
             self.active_slot = Some(slot_id);
             self.open_er_diagram(slot_id, schema);
         }
+        if let Some(schema) = requests.export_schema {
+            self.export_schema_json(slot_id, &schema);
+        }
         if let Some((schema, table)) = requests.generate_select {
             let dialect = self.slot_dialect(Some(slot_id));
             let fq = dialect.qualified_table(&schema, &table);
@@ -166,6 +172,71 @@ impl CottonDataApp {
             ctx.copy_text(text.clone());
             self.notify_success(format!("Copied `{text}`"));
         }
+    }
+
+    fn export_schema_json(&mut self, slot_id: ServerSlotId, schema: &str) {
+        let Some(profile) = self.registry.get(slot_id).map(|slot| slot.profile.clone()) else {
+            self.notify_error("Export failed: the server profile is unavailable.");
+            return;
+        };
+        let Some(catalog) = self.catalogs[slot_id.index()].as_ref() else {
+            self.notify_error("Export failed: the schema catalog is not loaded.");
+            return;
+        };
+        let default_name = format!(
+            "{}-{}.schema.json",
+            sanitize_file_stem(&profile.name),
+            sanitize_file_stem(schema)
+        );
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Schema JSON", &["json"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let engine_key = schema_engine_key(profile.engine);
+        let server = profile.endpoint.display_address();
+        let snapshot = schema_snapshot(catalog, &profile.name, &engine_key, &server, schema);
+        let json = match serde_json::to_string_pretty(&snapshot) {
+            Ok(json) => json,
+            Err(error) => {
+                self.notify_error(format!("Export failed: {error}"));
+                return;
+            }
+        };
+        match std::fs::write(&path, json) {
+            Ok(()) => self.notify_info(format!(
+                "Schema JSON exported to {}. Use CottonAPI → Collection → Contracts to map it.",
+                path.display()
+            )),
+            Err(error) => self.notify_error(format!("Export failed: {error}")),
+        }
+    }
+}
+
+fn schema_engine_key(engine: DatabaseEngine) -> String {
+    match engine {
+        DatabaseEngine::MySql => "mysql".to_string(),
+        DatabaseEngine::SqlServer => "sql_server".to_string(),
+        other => other.label().to_ascii_lowercase(),
+    }
+}
+
+fn sanitize_file_stem(value: &str) -> String {
+    let mut stem = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+            stem.push(ch);
+        } else if !stem.ends_with('-') {
+            stem.push('-');
+        }
+    }
+    let trimmed = stem.trim_matches('-');
+    if trimmed.is_empty() {
+        "schema".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -283,6 +354,10 @@ fn render_schema_node(
                     }
                     if ui.button(format!("{}  View ER Diagram", icon::TREE_STRUCTURE)).clicked() {
                         requests.open_er_diagram = Some(schema_name.to_string());
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  Export schema JSON…", icon::EXPORT)).clicked() {
+                        requests.export_schema = Some(schema_name.to_string());
                         ui.close_menu();
                     }
                     ui.separator();
@@ -495,4 +570,24 @@ fn render_table_node(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_file_stem, schema_engine_key};
+    use cottondata_core::DatabaseEngine;
+
+    #[test]
+    fn schema_engine_key_uses_contract_engine_names() {
+        assert_eq!(schema_engine_key(DatabaseEngine::MySql), "mysql");
+        assert_eq!(schema_engine_key(DatabaseEngine::SqlServer), "sql_server");
+        assert_eq!(schema_engine_key(DatabaseEngine::PostgreSql), "postgresql");
+    }
+
+    #[test]
+    fn sanitize_file_stem_removes_characters_invalid_in_file_names() {
+        assert_eq!(sanitize_file_stem("Prod / MySQL: 8"), "Prod-MySQL-8");
+        assert_eq!(sanitize_file_stem("sales_2024"), "sales_2024");
+        assert_eq!(sanitize_file_stem("  "), "schema");
+    }
 }
