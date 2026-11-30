@@ -15,6 +15,7 @@ use cottondata_storage::ConnectedServerState;
 use eframe::egui;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 impl CottonDataApp {
     pub(super) fn process_worker_events(&mut self, ctx: &egui::Context) {
@@ -122,6 +123,7 @@ impl CottonDataApp {
                             let was_loading_more = tab.is_loading_more;
                             tab.is_running = false;
                             tab.is_loading_more = false;
+                            tab.is_activation_refresh = false;
                             tab.is_counting_rows = false;
                             tab.is_submitting_mutations = false;
                             tab.is_loading_full_cell = false;
@@ -216,6 +218,8 @@ impl CottonDataApp {
                         tab.is_running = false;
                         tab.is_loading_more = false;
                         tab.scroll_fetch_failed = false;
+                        let was_activation_refresh = tab.is_activation_refresh;
+                        tab.is_activation_refresh = false;
                         tab.mutator.revert_all();
                         tab.inline_editor = None;
                         tab.selected_cell = None;
@@ -261,17 +265,27 @@ impl CottonDataApp {
                                     page.elapsed_ms,
                                     bytes as f64 / 1024.0
                                 );
-                                self.history = self.storage.record_history(
-                                    srv_name,
-                                    cur_schema,
-                                    page.executed_sql.clone(),
-                                    page.elapsed_ms,
-                                    true,
-                                );
+                                if !was_activation_refresh {
+                                    self.history = self.storage.record_history(
+                                        srv_name,
+                                        cur_schema,
+                                        page.executed_sql.clone(),
+                                        page.elapsed_ms,
+                                        true,
+                                    );
+                                }
                                 let evicted = self.memory_budget.record_allocation(format!("tab-{}", tab.id), bytes);
                                 let status_msg = tab.last_status_msg.clone();
                                 let batch_size = tab.loaded_batch_size;
                                 let keyset_order = tab.loaded_keyset_order.clone();
+                                let columns_unchanged = tab.page.as_ref().is_some_and(|previous_page| {
+                                    previous_page.columns.len() == page.columns.len()
+                                        && previous_page
+                                            .columns
+                                            .iter()
+                                            .zip(page.columns.iter())
+                                            .all(|(previous, current)| previous.name == current.name)
+                                });
                                 let page_arc = Arc::new(page);
                                 if tab.result_sets.len() > 1 && tab.active_result_idx < tab.result_sets.len() {
                                     let idx = tab.active_result_idx;
@@ -303,13 +317,16 @@ impl CottonDataApp {
                                     tab.active_result_idx = 0;
                                 }
                                 tab.page = Some(page_arc);
+                                tab.last_loaded_at = Some(Instant::now());
                                 tab.server_diagnostic = None;
                                 tab.record_exec_outcome(
                                     QueryExecOutcome::Succeeded,
                                     tab.last_status_msg.clone(),
                                 );
                                 tab.bump_page_generation();
-                                tab.column_widths.clear();
+                                if tab.bound_table.is_none() || !columns_unchanged {
+                                    tab.column_widths.clear();
+                                }
                                 tab.row_selection.clear();
                                 tab.record_view = None;
                                 tab.diff_rows = None;
@@ -622,7 +639,10 @@ impl CottonDataApp {
                                 tab.is_running = true;
                                 tab.is_loading_more = false;
                                 tab.scroll_fetch_failed = false;
-                                reload_table_after_save = Some((schema, table, tab.filter_sort.clone()));
+                                let filter_sort = tab.filter_sort.clone();
+                                tab.last_requested_filter = filter_sort.clone();
+                                tab.last_load_was_table_page = true;
+                                reload_table_after_save = Some((schema, table, filter_sort));
                             } else if let Some(executed_sql) = tab
                                 .page
                                 .as_ref()
@@ -924,6 +944,7 @@ impl CottonDataApp {
             tab.is_running = false;
             tab.is_counting_rows = false;
             tab.is_submitting_mutations = false;
+            tab.is_activation_refresh = false;
         }
     }
 

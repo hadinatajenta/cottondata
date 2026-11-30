@@ -183,6 +183,28 @@ impl CottonDataApp {
         }
     }
 
+    pub(super) fn request_refresh_active_tab(&mut self) {
+        let tab_idx = self.active_tab_idx;
+        let tab = &self.tabs[tab_idx];
+        if tab.is_running || tab.is_submitting_mutations {
+            return;
+        }
+        let page_index = tab.filter_sort.page_index;
+        let has_unsaved_changes = tab.has_any_unsaved_changes();
+        let has_inline_editor = tab.inline_editor.is_some();
+        let has_bound_table = tab.bound_table.is_some();
+        let has_page = tab.page.is_some();
+        if has_bound_table {
+            if has_unsaved_changes || has_inline_editor {
+                self.unsaved_guard_modal = Some(PendingDiscardAction::ReloadTablePage { page_index });
+            } else {
+                self.send_reload_active_table_page();
+            }
+        } else if has_page {
+            self.request_execute_active_tab(false);
+        }
+    }
+
     pub(super) fn send_reload_active_table_page(&mut self) {
         self.send_reload_active_table_page_with_seek(None);
     }
@@ -225,6 +247,8 @@ impl CottonDataApp {
             tab.loaded_keyset_order = keyset_order;
             let tid = tab.id;
             let fs = tab.filter_sort.clone();
+            tab.last_requested_filter = fs.clone();
+            tab.last_load_was_table_page = true;
             self.hub.send(
                 slot,
                 SlotCmd::LoadTablePage {

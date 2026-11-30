@@ -131,6 +131,40 @@ impl CompletionProvider {
         tables: &[SchemaTableHint],
         limit: usize,
     ) -> Vec<CompletionItem> {
+        Self::suggest_with_policy(sql, cursor_byte, tables, limit, false)
+    }
+
+    pub fn suggest_where_clause(
+        where_clause: &str,
+        cursor_byte: usize,
+        table: &SchemaTableHint,
+        limit: usize,
+    ) -> Vec<CompletionItem> {
+        let quoted_table = table.name.replace('`', "``");
+        let context = format!("SELECT * FROM `{quoted_table}` WHERE ");
+        let mut clamped = cursor_byte.min(where_clause.len());
+        while clamped > 0 && !where_clause.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        let mut sql = String::with_capacity(context.len() + where_clause.len());
+        sql.push_str(&context);
+        sql.push_str(where_clause);
+        let cursor = context.len() + clamped;
+        if is_cursor_in_string_or_comment(&sql, cursor) {
+            return Vec::new();
+        }
+        let mut items = Self::suggest_with_policy(&sql, cursor, std::slice::from_ref(table), limit, true);
+        items.retain(|item| !matches!(item.kind, CompletionKind::Table));
+        items
+    }
+
+    fn suggest_with_policy(
+        sql: &str,
+        cursor_byte: usize,
+        tables: &[SchemaTableHint],
+        limit: usize,
+        allow_empty_prefix: bool,
+    ) -> Vec<CompletionItem> {
         let clamped = cursor_byte.min(sql.len());
         let before = &sql[..clamped];
 
@@ -181,6 +215,21 @@ impl CompletionProvider {
 
         let clean = raw_prefix.trim_matches('`').to_ascii_lowercase();
         if clean.is_empty() {
+            if allow_empty_prefix {
+                let aliases = extract_table_aliases(sql);
+                for table in tables {
+                    if aliases.values().any(|t| t.eq_ignore_ascii_case(&table.name)) {
+                        for (col, dtype) in &table.columns {
+                            results.push(CompletionItem {
+                                label: col.clone(),
+                                detail: format!("{} · {}", table.name, dtype),
+                                kind: CompletionKind::Column,
+                            });
+                        }
+                    }
+                }
+                results.truncate(limit);
+            }
             return results;
         }
 
@@ -235,6 +284,14 @@ impl CompletionProvider {
     }
 }
 
+fn is_cursor_in_string_or_comment(sql: &str, cursor: usize) -> bool {
+    tokenize(sql).iter().any(|token| {
+        matches!(token.kind, TokenKind::StringLiteral | TokenKind::Comment)
+            && token.start < cursor
+            && cursor <= token.end
+    })
+}
+
 fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
     let tokens: Vec<_> = tokenize(sql)
         .into_iter()
@@ -279,21 +336,63 @@ fn extract_table_aliases(sql: &str) -> HashMap<String, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn resolves_table_alias_dot_completion() {
-        let tables = vec![SchemaTableHint {
+    fn orders_hint() -> SchemaTableHint {
+        SchemaTableHint {
             name: "orders".into(),
             columns: vec![
                 ("id".into(), "bigint unsigned".into()),
+                ("status".into(), "varchar(24)".into()),
                 ("order_total".into(), "decimal(12,2)".into()),
                 ("created_at".into(), "timestamp".into()),
             ],
-        }];
+        }
+    }
+
+    #[test]
+    fn resolves_table_alias_dot_completion() {
+        let tables = vec![orders_hint()];
         let sql = "SELECT o.ord FROM orders o WHERE o.id > 10";
         let cursor = sql.find(" FROM").unwrap();
         let items = CompletionProvider::suggest(sql, cursor, &tables, 10);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "order_total");
         assert_eq!(items[0].kind, CompletionKind::Column);
+    }
+
+    #[test]
+    fn where_clause_suggestions_return_all_columns_for_empty_prefix() {
+        let items = CompletionProvider::suggest_where_clause("", 0, &orders_hint(), 50);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].label, "id");
+        assert!(items.iter().all(|item| item.kind == CompletionKind::Column));
+    }
+
+    #[test]
+    fn where_clause_suggestions_filter_by_typed_prefix() {
+        let items = CompletionProvider::suggest_where_clause("sta", 3, &orders_hint(), 50);
+        assert_eq!(items[0].label, "status");
+        assert!(items.iter().all(|item| item.kind != CompletionKind::Table));
+    }
+
+    #[test]
+    fn where_clause_suggestions_return_columns_after_operator() {
+        let clause = "status = 'active' AND ";
+        let items = CompletionProvider::suggest_where_clause(clause, clause.len(), &orders_hint(), 50);
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().all(|item| item.kind == CompletionKind::Column));
+    }
+
+    #[test]
+    fn where_clause_suggestions_stay_silent_inside_string() {
+        let clause = "status = 'act";
+        let items = CompletionProvider::suggest_where_clause(clause, clause.len(), &orders_hint(), 50);
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn general_completion_keeps_empty_prefix_silent() {
+        let sql = "SELECT * FROM orders WHERE ";
+        let items = CompletionProvider::suggest(sql, sql.len(), &[orders_hint()], 50);
+        assert!(items.is_empty());
     }
 }

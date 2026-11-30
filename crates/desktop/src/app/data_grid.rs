@@ -1,4 +1,5 @@
 use super::query_tab::{limit_label, RecordViewState, TABLE_PAGE_SIZE_PRESETS};
+use super::where_filter::render_where_filter;
 use super::{ActiveStreamExport, CottonDataApp, PendingDiscardAction};
 use crate::theme::Palette;
 use crate::ui_kit::{
@@ -22,6 +23,7 @@ impl CottonDataApp {
         let mut export_stream_req = None;
         let mut cancel_export = false;
         let mut save_req: Option<bool> = None;
+        let mut refresh_req = false;
 
         let active_slot = self.tabs[self.active_tab_idx].slot.or(self.active_slot);
         let is_production = active_slot
@@ -78,11 +80,23 @@ impl CottonDataApp {
         ui.horizontal_wrapped(|ui| {
             let tab = &mut self.tabs[self.active_tab_idx];
             let is_busy = tab.is_running;
-            if is_busy && tab.page.is_some() {
-                busy_indicator(ui, p, "Loading…");
-                toolbar_divider(ui, p);
-            }
             if bound_table.is_some() {
+                if ghost_button(
+                    ui,
+                    p,
+                    icon::ARROW_CLOCKWISE,
+                    "Refresh",
+                    !is_busy && !tab.is_submitting_mutations,
+                )
+                    .on_hover_text("Reload this page with the current filter, sort, and page size (Cmd/Ctrl+R)")
+                    .clicked()
+                {
+                    refresh_req = true;
+                }
+                if is_busy && tab.page.is_some() {
+                    busy_indicator(ui, p, "Loading…");
+                }
+                toolbar_divider(ui, p);
                 let sql_toggle_label = if tab.show_sql_editor { "Hide SQL" } else { "Show SQL" };
                 if ghost_button(ui, p, icon::CODE, sql_toggle_label, true)
                     .on_hover_text("Toggle SQL query editor for this table tab")
@@ -93,14 +107,13 @@ impl CottonDataApp {
                 }
                 toolbar_divider(ui, p);
                 ui.add(egui::Label::new(icon_text(icon::FUNNEL, p.accent, "WHERE", p.text_muted, 11.5)).extend());
-                let filter_resp = ui.add(
-                    egui::TextEdit::singleline(&mut tab.filter_sort.where_clause)
-                        .hint_text("status = 'active' AND id > 100")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(220.0),
-                );
-                let is_submitted = filter_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (is_submitted && !is_busy) || ghost_button(ui, p, icon::CHECK, "Apply", !is_busy).clicked() {
+                if render_where_filter(
+                    ui,
+                    p,
+                    tab,
+                    bound_table.as_ref().map(|(_, table)| table.as_str()),
+                    is_busy,
+                ) {
                     reload_page_idx = Some(0);
                 }
                 toolbar_divider(ui, p);
@@ -363,6 +376,10 @@ impl CottonDataApp {
             self.mark_session_dirty();
         }
 
+        if refresh_req {
+            self.request_refresh_active_tab();
+        }
+
         if let Some(page_size) = new_table_page_size {
             if self.tabs[self.active_tab_idx].mutator.has_changes() {
                 self.unsaved_guard_modal = Some(PendingDiscardAction::ChangeTablePageSize(page_size));
@@ -598,6 +615,7 @@ impl CottonDataApp {
             cancel_flag,
         );
     }
+
 }
 
 fn format_compact_count(n: u64) -> String {

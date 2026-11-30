@@ -1958,14 +1958,14 @@ fn build_fold_preview_snippet(
     out
 }
 
-fn char_index_to_byte(text: &str, char_idx: usize) -> usize {
+pub(super) fn char_index_to_byte(text: &str, char_idx: usize) -> usize {
     text.char_indices()
         .nth(char_idx)
         .map(|(byte_idx, _)| byte_idx)
         .unwrap_or(text.len())
 }
 
-fn byte_to_char_index(text: &str, byte_idx: usize) -> usize {
+pub(super) fn byte_to_char_index(text: &str, byte_idx: usize) -> usize {
     let mut clamped = byte_idx.min(text.len());
     while clamped > 0 && !text.is_char_boundary(clamped) {
         clamped -= 1;

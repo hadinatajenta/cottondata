@@ -29,6 +29,7 @@ mod table_actions;
 mod top_bar;
 mod transaction_bar;
 mod update_modal;
+mod where_filter;
 mod workspace;
 
 use crate::theme::{install_fonts, AppTheme};
@@ -62,6 +63,7 @@ use std::time::{Duration, Instant};
 use update_modal::{render_update_modal, UpdateModalAction, UpdateModalState, UpdateStatus};
 
 const MAX_TABLE_DETAILS_CACHE: usize = 64;
+const FOCUS_REFRESH_MIN_AGE: Duration = Duration::from_secs(2);
 
 pub(super) struct TableDetailsCache {
     entries: HashMap<(usize, String, String), TableDetail>,
@@ -194,6 +196,10 @@ pub struct CottonDataApp {
     active_tab_idx: usize,
     next_tab_id: u64,
     bottom_tab: BottomDeckTab,
+    activation_tracking_ready: bool,
+    last_active_tab_idx: usize,
+    last_bottom_tab: BottomDeckTab,
+    was_window_focused: bool,
     explorer_filter: String,
     show_system_schemas: bool,
     memory_budget: MemoryBudget,
@@ -275,6 +281,10 @@ impl CottonDataApp {
             active_tab_idx: 0,
             next_tab_id: 2,
             bottom_tab: BottomDeckTab::DataGrid,
+            activation_tracking_ready: false,
+            last_active_tab_idx: 0,
+            last_bottom_tab: BottomDeckTab::DataGrid,
+            was_window_focused: false,
             explorer_filter: String::new(),
             show_system_schemas,
             memory_budget: MemoryBudget::default(),
@@ -706,17 +716,7 @@ impl CottonDataApp {
             self.open_sql_find(show_replace);
         }
         if refresh_active {
-            let tab = &self.tabs[self.active_tab_idx];
-            if tab.bound_table.is_some() {
-                let page_index = tab.filter_sort.page_index;
-                if tab.mutator.has_changes() {
-                    self.unsaved_guard_modal = Some(PendingDiscardAction::ReloadTablePage { page_index });
-                } else {
-                    self.send_reload_active_table_page();
-                }
-            } else if tab.page.is_some() {
-                self.request_execute_active_tab(false);
-            }
+            self.request_refresh_active_tab();
         }
         if save_snippet {
             let sql = self.tabs[self.active_tab_idx].sql.clone();
@@ -893,6 +893,68 @@ impl CottonDataApp {
             }
         }
     }
+
+    fn maybe_refresh_active_table_on_activation(&mut self, ctx: &egui::Context) {
+        let is_focused = ctx.input(|input| input.focused);
+        if !self.activation_tracking_ready {
+            self.activation_tracking_ready = true;
+            self.last_active_tab_idx = self.active_tab_idx;
+            self.last_bottom_tab = self.bottom_tab;
+            self.was_window_focused = is_focused;
+            return;
+        }
+
+        let tab_activated = self.active_tab_idx != self.last_active_tab_idx;
+        let deck_activated =
+            self.bottom_tab == BottomDeckTab::DataGrid && self.last_bottom_tab != BottomDeckTab::DataGrid;
+        let focus_regained = is_focused && !self.was_window_focused;
+        self.last_active_tab_idx = self.active_tab_idx;
+        self.last_bottom_tab = self.bottom_tab;
+        self.was_window_focused = is_focused;
+
+        if !is_focused
+            || self.bottom_tab != BottomDeckTab::DataGrid
+            || !(tab_activated || deck_activated || focus_regained)
+            || self.is_any_modal_open()
+        {
+            return;
+        }
+
+        let should_refresh = {
+            let tab = &self.tabs[self.active_tab_idx];
+            let Some(last_loaded_at) = tab.last_loaded_at else {
+                return;
+            };
+            if tab.bound_table.is_none()
+                || tab.page.is_none()
+                || tab
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.row_count > tab.loaded_batch_size as usize)
+                || tab.is_running
+                || tab.is_submitting_mutations
+                || tab.inline_editor.is_some()
+                || tab.show_sql_editor
+                || tab.has_any_unsaved_changes()
+                || !tab.last_load_was_table_page
+                || tab.last_requested_filter != tab.filter_sort
+                || last_loaded_at.elapsed() < FOCUS_REFRESH_MIN_AGE
+            {
+                return;
+            }
+            let Some(slot) = tab.slot.or(self.active_slot) else {
+                return;
+            };
+            self.registry
+                .get(slot)
+                .is_some_and(|server| matches!(server.status, ConnectionStatus::Connected))
+        };
+
+        if should_refresh {
+            self.tabs[self.active_tab_idx].is_activation_refresh = true;
+            self.send_reload_active_table_page();
+        }
+    }
 }
 
 impl eframe::App for CottonDataApp {
@@ -905,6 +967,7 @@ impl eframe::App for CottonDataApp {
         self.handle_shortcuts(ctx);
         self.flush_debounced_session(ctx);
         self.tick_keepalive(ctx);
+        self.maybe_refresh_active_table_on_activation(ctx);
 
         let palette = self.theme.palette();
         self.render_top_bar(ctx, palette);

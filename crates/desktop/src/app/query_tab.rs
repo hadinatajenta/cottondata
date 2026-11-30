@@ -8,6 +8,7 @@ use cottondata_grid::{CellValue, ColumnarPage, PageFilterSort, SortDirection, St
 use cottondata_sql::{compute_line_spans, find_matches, line_index_for_byte, SearchOptions, SqlDiagnostic};
 use cottondata_storage::{SessionSortOrder, SessionTabState};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) const QUERY_LIMIT_PRESETS: &[(u32, &str)] = &[
     (50, "50"),
@@ -159,6 +160,10 @@ pub(super) struct QueryTab {
     pub(super) selection_byte_range: Option<(usize, usize)>,
     pub(super) bound_table: Option<(String, String)>,
     pub(super) filter_sort: PageFilterSort,
+    pub(super) last_requested_filter: PageFilterSort,
+    pub(super) last_loaded_at: Option<Instant>,
+    pub(super) last_load_was_table_page: bool,
+    pub(super) is_activation_refresh: bool,
     pub(super) console_sort: Option<(usize, String, SortDirection)>,
     pub(super) console_sorted_indices: Option<Vec<usize>>,
     pub(super) console_base_sql: Option<String>,
@@ -193,6 +198,9 @@ pub(super) struct QueryTab {
     pub(super) show_sql_editor: bool,
     pub(super) find_replace: FindReplaceState,
     pub(super) completion_popup: CompletionPopupState,
+    pub(super) where_completion: CompletionPopupState,
+    pub(super) where_cursor_byte: usize,
+    pub(super) where_pending_cursor_byte: Option<usize>,
     pub(super) pending_cursor_range: Option<(usize, usize)>,
     pub(super) fold_state: SqlFoldState,
     pub(super) undo_stack: SqlUndoStack,
@@ -208,6 +216,10 @@ pub(super) struct QueryTab {
 
 impl QueryTab {
     pub(super) fn new_console(id: u64, slot: Option<ServerSlotId>) -> Self {
+        let filter_sort = PageFilterSort {
+            page_size: DEFAULT_PAGE_SIZE,
+            ..Default::default()
+        };
         Self {
             id,
             title: format!("Console {id}"),
@@ -216,10 +228,11 @@ impl QueryTab {
             cursor_byte: 0,
             selection_byte_range: None,
             bound_table: None,
-            filter_sort: PageFilterSort {
-                page_size: DEFAULT_PAGE_SIZE,
-                ..Default::default()
-            },
+            filter_sort: filter_sort.clone(),
+            last_requested_filter: filter_sort,
+            last_loaded_at: None,
+            last_load_was_table_page: false,
+            is_activation_refresh: false,
             console_sort: None,
             console_sorted_indices: None,
             console_base_sql: None,
@@ -254,6 +267,9 @@ impl QueryTab {
             show_sql_editor: true,
             find_replace: FindReplaceState::default(),
             completion_popup: CompletionPopupState::default(),
+            where_completion: CompletionPopupState::default(),
+            where_cursor_byte: 0,
+            where_pending_cursor_byte: None,
             pending_cursor_range: None,
             fold_state: SqlFoldState::default(),
             undo_stack: SqlUndoStack::default(),
@@ -289,7 +305,11 @@ impl QueryTab {
             cursor_byte: 0,
             selection_byte_range: None,
             bound_table: Some((schema, table)),
-            filter_sort,
+            filter_sort: filter_sort.clone(),
+            last_requested_filter: filter_sort,
+            last_loaded_at: None,
+            last_load_was_table_page: true,
+            is_activation_refresh: false,
             console_sort: None,
             console_sorted_indices: None,
             console_base_sql: None,
@@ -324,6 +344,9 @@ impl QueryTab {
             show_sql_editor: false,
             find_replace: FindReplaceState::default(),
             completion_popup: CompletionPopupState::default(),
+            where_completion: CompletionPopupState::default(),
+            where_cursor_byte: 0,
+            where_pending_cursor_byte: None,
             pending_cursor_range: None,
             fold_state: SqlFoldState::default(),
             undo_stack: SqlUndoStack::default(),
@@ -370,7 +393,11 @@ impl QueryTab {
             cursor_byte,
             selection_byte_range: None,
             bound_table: state.bound_table.clone(),
-            filter_sort,
+            filter_sort: filter_sort.clone(),
+            last_requested_filter: filter_sort,
+            last_loaded_at: None,
+            last_load_was_table_page: state.bound_table.is_some(),
+            is_activation_refresh: false,
             console_sort: None,
             console_sorted_indices: None,
             console_base_sql: None,
@@ -405,6 +432,9 @@ impl QueryTab {
             show_sql_editor: state.show_sql_editor.unwrap_or_else(|| state.bound_table.is_none()),
             find_replace: FindReplaceState::default(),
             completion_popup: CompletionPopupState::default(),
+            where_completion: CompletionPopupState::default(),
+            where_cursor_byte: 0,
+            where_pending_cursor_byte: None,
             pending_cursor_range: None,
             fold_state: SqlFoldState::from_saved_lines(&state.folded_start_lines),
             undo_stack: SqlUndoStack::default(),

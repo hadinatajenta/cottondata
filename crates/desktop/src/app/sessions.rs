@@ -166,6 +166,8 @@ impl CottonDataApp {
                     tab.loaded_batch_size = tab.filter_sort.page_size.max(20);
                     tab.loaded_keyset_order = keyset_order;
                     tab.last_status_msg = "Loading table page…".into();
+                    tab.last_requested_filter = tab.filter_sort.clone();
+                    tab.last_load_was_table_page = true;
                     to_load.push((tab.id, schema, table, tab.filter_sort.clone(), default_order_column));
                 }
             }

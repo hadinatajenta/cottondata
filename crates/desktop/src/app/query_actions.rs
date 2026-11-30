@@ -137,6 +137,7 @@ impl CottonDataApp {
             single_pk.as_deref(),
         );
         let filter_sort = tab.filter_sort.clone();
+        tab.last_requested_filter = filter_sort.clone();
         self.tabs.push(tab);
         self.active_tab_idx = self.tabs.len() - 1;
         self.hub.send(
@@ -190,6 +191,7 @@ impl CottonDataApp {
             return;
         };
         let tab_id = tab.id;
+        self.tabs[self.active_tab_idx].last_load_was_table_page = false;
         self.clear_toast();
         self.dispatch_statements(slot, tab_id, vec![sql], UNLIMITED_ROWS);
     }
@@ -410,6 +412,7 @@ impl CottonDataApp {
                 tab.last_status_msg = "Executing query…".into();
             }
         }
+        self.tabs[self.active_tab_idx].last_load_was_table_page = false;
         if statements.len() > 1 {
             self.hub.send(
                 slot,

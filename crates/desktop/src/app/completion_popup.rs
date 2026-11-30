@@ -67,6 +67,23 @@ pub(super) fn collect_visible_completions(
         .collect()
 }
 
+pub(super) fn collect_where_completions(
+    where_clause: &str,
+    cursor_byte: usize,
+    table: &SchemaTableHint,
+) -> (Vec<CompletionItem>, String) {
+    let clamped = cursor_byte.min(where_clause.len());
+    if !where_clause.is_char_boundary(clamped) {
+        return (Vec::new(), String::new());
+    }
+    let typed_prefix = typed_word(where_clause, clamped);
+    let items = CompletionProvider::suggest_where_clause(where_clause, clamped, table, MAX_COMPLETIONS)
+        .into_iter()
+        .filter(|candidate| !candidate.label.eq_ignore_ascii_case(typed_prefix))
+        .collect();
+    (items, typed_prefix.to_string())
+}
+
 pub(super) fn consume_completion_keys(
     ui: &egui::Ui,
     state: &mut CompletionPopupState,
@@ -369,5 +386,35 @@ mod tests {
         assert_eq!(matched_prefix_len("merchant_data", "MERCH"), 5);
         assert_eq!(matched_prefix_len("merchant_data", "`merch"), 5);
         assert_eq!(matched_prefix_len("merchant_data", "data"), 0);
+    }
+
+    #[test]
+    fn where_completions_return_columns_for_empty_prefix() {
+        let table = SchemaTableHint {
+            name: "merchant_data".into(),
+            columns: vec![
+                ("id".into(), "bigint".into()),
+                ("status".into(), "varchar(16)".into()),
+            ],
+        };
+        let (items, prefix) = collect_where_completions("", 0, &table);
+        assert_eq!(prefix, "");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "id");
+    }
+
+    #[test]
+    fn where_completions_filter_by_typed_prefix() {
+        let table = SchemaTableHint {
+            name: "merchant_data".into(),
+            columns: vec![
+                ("id".into(), "bigint".into()),
+                ("status".into(), "varchar(16)".into()),
+            ],
+        };
+        let (items, prefix) = collect_where_completions("sta", 3, &table);
+        assert_eq!(prefix, "sta");
+        assert_eq!(items[0].label, "status");
+        assert!(items.iter().all(|item| item.kind != CompletionKind::Table));
     }
 }
