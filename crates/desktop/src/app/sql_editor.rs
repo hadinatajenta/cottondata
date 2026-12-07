@@ -1,6 +1,7 @@
 use super::completion_popup::{
     collect_visible_completions, consume_completion_keys, render_completion_popup, typed_word, CompletionKeyAction,
 };
+use super::query_actions::insert_where_in_statement_span;
 use super::query_tab::{limit_label, QUERY_LIMIT_PRESETS};
 use super::sql_fold::{
     fnv1a64 as fold_fnv1a64, FoldProjection, FoldedTextBuffer, QueryExecOutcome,
@@ -11,15 +12,17 @@ use crate::theme::{
     RADIUS_CONTROL,
 };
 use crate::ui_kit::{
-    banner, caption, ghost_button, icon, icon_button, icon_button_enabled, inset_frame, primary_button,
-    secondary_button, styled_text_input, tinted_ghost_button, toolbar_divider,
+    banner, caption, danger_button, ghost_button, icon, icon_button, icon_button_enabled,
+    inset_frame, primary_button, secondary_button, styled_text_input, tinted_ghost_button,
+    toolbar_divider,
 };
 use crate::worker::SlotCmd;
 use cottondata_sql::{
     analyze_statement, compute_line_spans, duplicate_lines, format_mysql, gutter_fold_regions,
     line_index_for_byte, move_lines_down, move_lines_up, replace_all_matches, replace_match,
-    statement_at_offset, toggle_line_comment, EditResult, FoldRegion, SearchOptions,
-    SqlDiagSeverity, SqlDiagSource, SqlDiagnostic, SqlQuickFix, WriteClass,
+    split_statements, statement_at_offset, toggle_line_comment, EditResult, FoldRegion,
+    SearchOptions, SqlDiagSeverity, SqlDiagSource, SqlDiagnostic, SqlQuickFix, UnsafeDmlKind,
+    WriteClass,
 };
 use eframe::egui::{
     self, text::CCursor, text::CCursorRange, Align2, Color32, CornerRadius, FontFamily, FontId,
@@ -62,12 +65,56 @@ impl CottonDataApp {
         let mut do_unfold_all = false;
         let mut jump_to_next_diag = false;
 
-        let (is_running, safety_warning, has_selection, slot_for_tab, has_collapsed_folds, exec_outcome) = {
+        let (
+            is_running,
+            safety_warning,
+            active_unsafe_dml,
+            active_stmt_span,
+            any_unsafe_dml_in_tab,
+            has_selection,
+            slot_for_tab,
+            has_collapsed_folds,
+            exec_outcome,
+        ) = {
             let tab = &self.tabs[self.active_tab_idx];
-            let stmt = statement_at_offset(&tab.sql, tab.cursor_byte)
-                .map(|s| s.sql)
-                .unwrap_or(&tab.sql);
-            let safety = analyze_statement(stmt);
+            let mut active_safety = None;
+            let mut active_span = None;
+            if let Some((lo, hi)) = tab.selection_byte_range {
+                let lo = lo.min(tab.sql.len());
+                let hi = hi.min(tab.sql.len());
+                if lo < hi && tab.sql.is_char_boundary(lo) && tab.sql.is_char_boundary(hi) {
+                    let selected = &tab.sql[lo..hi];
+                    for s in split_statements(selected) {
+                        let s_safety = analyze_statement(s.sql);
+                        if s_safety.unsafe_dml.is_some() {
+                            active_safety = Some(s_safety);
+                            active_span = Some((lo + s.start, lo + s.end));
+                            break;
+                        }
+                        if active_safety.is_none() && matches!(s_safety.class, WriteClass::Destructive) {
+                            active_safety = Some(s_safety);
+                            active_span = Some((lo + s.start, lo + s.end));
+                        }
+                    }
+                    if active_safety.is_none() {
+                        active_safety = Some(analyze_statement(selected));
+                        active_span = Some((lo, hi));
+                    }
+                }
+            }
+            let (safety, span) = match (active_safety, active_span) {
+                (Some(s), Some(sp)) => (s, sp),
+                _ => {
+                    if let Some(s) = statement_at_offset(&tab.sql, tab.cursor_byte) {
+                        (analyze_statement(s.sql), (s.start, s.end))
+                    } else {
+                        (analyze_statement(&tab.sql), (0, tab.sql.len()))
+                    }
+                }
+            };
+            let any_unsafe = split_statements(&tab.sql)
+                .into_iter()
+                .any(|s| analyze_statement(s.sql).unsafe_dml.is_some());
             (
                 tab.is_running,
                 if matches!(safety.class, WriteClass::Destructive) {
@@ -75,6 +122,9 @@ impl CottonDataApp {
                 } else {
                     None
                 },
+                safety.unsafe_dml,
+                span,
+                any_unsafe,
                 tab.selection_byte_range.is_some(),
                 tab.slot.or(self.active_slot),
                 tab.fold_state.has_collapsed(),
@@ -140,12 +190,26 @@ impl CottonDataApp {
 
         ui.horizontal(|ui| {
             let run_label = if has_selection { "Run selected" } else { "Run" };
-            run_current = primary_button(ui, p, icon::PLAY, run_label, !is_running)
-                .on_hover_text("Run selection or statement at cursor (Cmd/Ctrl+Enter)")
-                .clicked();
-            run_all = ghost_button(ui, p, icon::FAST_FORWARD, "Run all", !is_running)
-                .on_hover_text("Run all statements in editor as separate result tabs (Cmd/Ctrl+Shift+Enter)")
-                .clicked();
+            run_current = if active_unsafe_dml.is_some() {
+                danger_button(ui, p, icon::WARNING, run_label, !is_running)
+                    .on_hover_text("Missing WHERE condition — confirmation required before running (Cmd/Ctrl+Enter)")
+                    .clicked()
+            } else {
+                primary_button(ui, p, icon::PLAY, run_label, !is_running)
+                    .on_hover_text("Run selection or statement at cursor (Cmd/Ctrl+Enter)")
+                    .clicked()
+            };
+            run_all = if any_unsafe_dml_in_tab {
+                tinted_ghost_button(ui, p.danger, icon::FAST_FORWARD, "Run all", !is_running)
+                    .on_hover_text(
+                        "Contains UPDATE/DELETE without WHERE — confirmation required before running (Cmd/Ctrl+Shift+Enter)",
+                    )
+                    .clicked()
+            } else {
+                ghost_button(ui, p, icon::FAST_FORWARD, "Run all", !is_running)
+                    .on_hover_text("Run all statements in editor as separate result tabs (Cmd/Ctrl+Shift+Enter)")
+                    .clicked()
+            };
             stop_query = tinted_ghost_button(ui, p.danger, icon::STOP, "Stop", is_running)
                 .on_hover_text("Cancel the running statement")
                 .clicked();
@@ -268,6 +332,7 @@ impl CottonDataApp {
         let mut fold_changed = false;
         let mut editor_lost_focus = false;
         let mut pending_quick_fix: Option<SqlQuickFix> = None;
+        let mut add_where_span: Option<(usize, usize)> = None;
 
         if let Some(new_limit) = selected_limit {
             self.tabs[self.active_tab_idx].row_limit = Some(new_limit);
@@ -288,11 +353,6 @@ impl CottonDataApp {
             let tab = &mut self.tabs[self.active_tab_idx];
             tab.fold_state.unfold_all();
             fold_changed = true;
-        }
-
-        if let Some(warn) = safety_warning {
-            banner(ui, p, p.warning, icon::WARNING, &format!("Safety guard: {warn}"), false);
-            ui.add_space(4.0);
         }
 
         let server_diag_banner = self.tabs[self.active_tab_idx].server_diagnostic.clone();
@@ -1323,6 +1383,78 @@ impl CottonDataApp {
                 tab.undo_stack
                     .record_before_edit(&pre_sql, pre_cursor, pre_sel, now_secs, force_new_undo_group);
                 tab.invalidate_stale_exec_state_on_edit();
+            }
+        }
+
+        if let Some(warn) = safety_warning {
+            ui.add_space(4.0);
+            if let Some(unsafe_kind) = active_unsafe_dml {
+                let action_label = match unsafe_kind {
+                    UnsafeDmlKind::UpdateWithoutWhere | UnsafeDmlKind::DeleteWithoutWhere => "Add WHERE",
+                };
+                egui::Frame::new()
+                    .fill(p.danger.gamma_multiply(0.10))
+                    .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        let row_w = ui.available_width();
+                        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::hover());
+                        let mut right_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(row_rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        right_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+                        let fix_btn = egui::Button::new(
+                            RichText::new(format!("{} {action_label}", icon::SPARKLE))
+                                .size(11.5)
+                                .color(p.danger),
+                        )
+                        .fill(p.danger.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0, p.danger.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL));
+                        if right_ui
+                            .add(fix_btn)
+                            .on_hover_text("Insert a WHERE clause into this statement")
+                            .clicked()
+                        {
+                            add_where_span = Some(active_stmt_span);
+                        }
+                        let left_right = (right_ui.min_rect().left() - 8.0).max(row_rect.left() + 40.0);
+                        let left_rect = Rect::from_min_max(row_rect.min, Pos2::new(left_right, row_rect.max.y));
+                        let mut left_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(left_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+                        left_ui.label(RichText::new(icon::WARNING).size(13.5).color(p.danger));
+                        let msg = format!("Safety guard: {warn}");
+                        left_ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&msg)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&msg);
+                    });
+            } else {
+                banner(ui, p, p.warning, icon::WARNING, &format!("Safety guard: {warn}"), false);
+            }
+        }
+
+        if let Some((lo, hi)) = add_where_span {
+            let tab = &mut self.tabs[self.active_tab_idx];
+            if insert_where_in_statement_span(tab, dialect, lo, hi, now_secs) {
+                sql_edited = true;
+                fold_changed = true;
+                ui.memory_mut(|m| m.request_focus(editor_id));
+                ui.ctx().request_repaint();
             }
         }
 

@@ -168,6 +168,42 @@ pub(super) fn render_cell_context_menu(
             }
         }
     }
+    if let Some(col_meta) = view.page.columns.get(column) {
+        let is_pinned = view.is_column_pinned(column);
+        let pin_label = if is_pinned {
+            format!("Unpin column {}", col_meta.name)
+        } else {
+            format!("Pin column {}", col_meta.name)
+        };
+        if menu_item(
+            ui,
+            icon_text(
+                icon::PUSH_PIN,
+                if is_pinned { palette.warning } else { palette.accent },
+                &pin_label,
+                palette.text_primary,
+                13.0,
+            ),
+            "",
+        ) {
+            action = Some(TableAction::TogglePinColumn(column));
+        }
+        if !view.pinned_columns.is_empty()
+            && menu_item(
+                ui,
+                icon_text(
+                    icon::X,
+                    palette.text_muted,
+                    "Unpin all columns",
+                    palette.text_primary,
+                    13.0,
+                ),
+                "",
+            )
+        {
+            action = Some(TableAction::UnpinAllColumns);
+        }
+    }
     ui.separator();
 
     let is_column_editable = view.editability.is_column_editable(column);

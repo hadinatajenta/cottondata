@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -35,7 +35,7 @@ cottondata-sql = { path = "crates/sql" }
 cottondata-grid = { path = "crates/grid" }
 cottondata-storage = { path = "crates/storage" }
 
-eframe = { version = "=0.31.1", default-features = false, features = ["accesskit", "glow"] }
+eframe = { version = "=0.31.1", default-features = false, features = ["accesskit", "glow", "wayland", "x11"] }
 rfd = { version = "=0.15.3", default-features = false }
 egui-phosphor = { version = "=0.9.0", default-features = false, features = ["regular"] }
 tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }

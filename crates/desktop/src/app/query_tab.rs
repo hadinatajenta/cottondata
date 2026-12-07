@@ -143,6 +143,7 @@ pub(super) struct StoredResultSet {
     pub(super) status_msg: String,
     pub(super) mutator: StagedMutator,
     pub(super) column_widths: Vec<f32>,
+    pub(super) pinned_columns: Vec<usize>,
     pub(super) selected_cell: Option<(usize, usize)>,
     pub(super) row_selection: RowSelection,
     pub(super) batch_size: u32,
@@ -188,6 +189,7 @@ pub(super) struct QueryTab {
     pub(super) cell_edit_is_default: bool,
     pub(super) explain: Option<ExplainResult>,
     pub(super) column_widths: Vec<f32>,
+    pub(super) pinned_columns: Vec<usize>,
     pub(super) row_selection: RowSelection,
     pub(super) is_inspector_open: bool,
     pub(super) record_view: Option<RecordViewState>,
@@ -257,6 +259,7 @@ impl QueryTab {
             cell_edit_is_default: false,
             explain: None,
             column_widths: Vec::new(),
+            pinned_columns: Vec::new(),
             row_selection: RowSelection::default(),
             is_inspector_open: false,
             record_view: None,
@@ -334,6 +337,7 @@ impl QueryTab {
             cell_edit_is_default: false,
             explain: None,
             column_widths: Vec::new(),
+            pinned_columns: Vec::new(),
             row_selection: RowSelection::default(),
             is_inspector_open: false,
             record_view: None,
@@ -422,6 +426,7 @@ impl QueryTab {
             cell_edit_is_default: false,
             explain: None,
             column_widths: Vec::new(),
+            pinned_columns: Vec::new(),
             row_selection: RowSelection::default(),
             is_inspector_open: false,
             record_view: None,
@@ -671,6 +676,7 @@ impl QueryTab {
             slot.status_msg = self.last_status_msg.clone();
             slot.mutator = self.mutator.clone();
             slot.column_widths = self.column_widths.clone();
+            slot.pinned_columns = self.pinned_columns.clone();
             slot.selected_cell = self.selected_cell;
             slot.row_selection = self.row_selection.clone();
             slot.batch_size = self.loaded_batch_size;
@@ -695,6 +701,7 @@ impl QueryTab {
             self.last_status_msg = first.status_msg.clone();
             self.mutator = first.mutator.clone();
             self.column_widths = first.column_widths.clone();
+            self.pinned_columns = first.pinned_columns.clone();
             self.selected_cell = first.selected_cell;
             self.row_selection = first.row_selection.clone();
             self.loaded_batch_size = first.batch_size;
@@ -719,6 +726,7 @@ impl QueryTab {
         self.last_status_msg = next.status_msg.clone();
         self.mutator = next.mutator.clone();
         self.column_widths = next.column_widths.clone();
+        self.pinned_columns = next.pinned_columns.clone();
         self.selected_cell = next.selected_cell;
         self.row_selection = next.row_selection.clone();
         self.loaded_batch_size = next.batch_size;
@@ -744,6 +752,7 @@ impl QueryTab {
             self.console_base_sql = None;
             self.mutator.revert_all();
             self.column_widths.clear();
+            self.pinned_columns.clear();
             self.selected_cell = None;
             self.row_selection.clear();
             self.record_view = None;
@@ -761,6 +770,7 @@ impl QueryTab {
         self.last_status_msg = next.status_msg.clone();
         self.mutator = next.mutator.clone();
         self.column_widths = next.column_widths.clone();
+        self.pinned_columns = next.pinned_columns.clone();
         self.selected_cell = next.selected_cell;
         self.row_selection = next.row_selection.clone();
         self.loaded_batch_size = next.batch_size;
@@ -777,6 +787,14 @@ impl QueryTab {
                 .iter()
                 .enumerate()
                 .any(|(i, rs)| i != self.active_result_idx && rs.mutator.has_changes())
+    }
+
+    pub(super) fn toggle_pin_column(&mut self, column: usize) {
+        if let Some(pos) = self.pinned_columns.iter().position(|&c| c == column) {
+            self.pinned_columns.remove(pos);
+        } else if self.page.as_ref().is_some_and(|p| column < p.columns.len()) {
+            self.pinned_columns.push(column);
+        }
     }
 }
 

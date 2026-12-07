@@ -549,6 +549,8 @@ impl CottonDataApp {
             TableAction::CopyValue { row, column } => self.copy_cell_value(ctx, row, column),
             TableAction::CopyRows(format) => self.copy_selected_rows(ctx, format),
             TableAction::SelectAll => self.select_all_rows(),
+            TableAction::TogglePinColumn(col_idx) => tab.toggle_pin_column(col_idx),
+            TableAction::UnpinAllColumns => tab.pinned_columns.clear(),
         }
     }
 

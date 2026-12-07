@@ -1,12 +1,15 @@
 use super::params_modal::ParamModalState;
 use super::query_tab::{QueryTab, MAX_APPENDED_ROWS};
-use super::{CottonDataApp, PendingDiscardAction};
+use super::{
+    CottonDataApp, FlaggedUnsafeDml, ImpactCountStatus, PendingDiscardAction, UnsafeDmlGuardState,
+};
 use crate::worker::SlotCmd;
 use cottondata_core::{ServerSlotId, SqlDialect, DEFAULT_PAGE_SIZE, UNLIMITED_ROWS};
 use cottondata_grid::{format_keyset_literal, KeysetSeek, SortDirection};
 use cottondata_sql::{
-    build_paginated_query, build_sorted_query, can_auto_paginate, extract_params_for_statements,
-    has_explicit_row_limit, query_param_fingerprint, split_statements, statement_at_offset,
+    analyze_statement, build_paginated_query, build_sorted_query, can_auto_paginate,
+    extract_params_for_statements, has_explicit_row_limit, query_param_fingerprint,
+    split_statements, statement_at_offset, where_fix_for_statement,
 };
 
 impl CottonDataApp {
@@ -394,6 +397,75 @@ impl CottonDataApp {
         if statements.is_empty() {
             return;
         }
+        let (is_read_only, is_production) = self
+            .registry
+            .get(slot)
+            .map(|s| (s.profile.read_only, s.profile.is_production()))
+            .unwrap_or((false, false));
+        let guard_enabled = !is_read_only && (self.sessions_store.confirm_unsafe_dml || is_production);
+        if guard_enabled {
+            let mut flagged = collect_flagged_unsafe_dml(&statements);
+            if !flagged.is_empty() {
+                self.unsafe_dml_check_seq += 1;
+                let check_id = self.unsafe_dml_check_seq;
+                let dialect = self.slot_dialect(Some(slot));
+                let active_schema = self
+                    .registry
+                    .get(slot)
+                    .and_then(|s| s.runtime.as_ref())
+                    .and_then(|r| r.current_schema.clone());
+                let mut count_queries = Vec::new();
+                for item in &mut flagged {
+                    if let Some(table_ref) = item.table.as_deref() {
+                        let (schema_guess, table_only) = match table_ref.rsplit_once('.') {
+                            Some((s, t)) => (Some(s), t),
+                            None => (active_schema.as_deref(), table_ref),
+                        };
+                        let estimate = schema_guess
+                            .and_then(|s| self.cached_table_detail(slot, s, table_only))
+                            .and_then(|d| d.row_estimate);
+                        item.impact = ImpactCountStatus::Checking { estimate };
+                        count_queries.push((
+                            item.stmt_index,
+                            build_impact_count_sql(dialect, table_ref, active_schema.as_deref()),
+                        ));
+                    } else {
+                        item.impact = ImpactCountStatus::Unavailable;
+                    }
+                }
+                if !count_queries.is_empty() {
+                    self.hub.send(
+                        slot,
+                        SlotCmd::CountImpactedRows {
+                            check_id,
+                            queries: count_queries,
+                        },
+                    );
+                }
+                self.unsafe_dml_guard_modal = Some(UnsafeDmlGuardState {
+                    check_id,
+                    slot,
+                    tab_id,
+                    statements,
+                    max_rows,
+                    flagged,
+                });
+                return;
+            }
+        }
+        self.dispatch_statements_confirmed(slot, tab_id, statements, max_rows);
+    }
+
+    pub(super) fn dispatch_statements_confirmed(
+        &mut self,
+        slot: ServerSlotId,
+        tab_id: u64,
+        statements: Vec<String>,
+        max_rows: u32,
+    ) {
+        if statements.is_empty() {
+            return;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.is_running = true;
             tab.is_loading_more = false;
@@ -440,6 +512,107 @@ impl CottonDataApp {
         }
         self.persist_sessions_now();
     }
+
+    pub(super) fn focus_and_insert_where_in_tab(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        tab_id: u64,
+        stmt_span: Option<(usize, usize)>,
+        now_secs: f64,
+    ) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let slot = self.tabs[tab_idx].slot.or(self.active_slot);
+        let dialect = self.slot_dialect(slot);
+        self.active_tab_idx = tab_idx;
+        let tab = &mut self.tabs[tab_idx];
+        let (lo, hi) = stmt_span.unwrap_or_else(|| {
+            statement_at_offset(&tab.sql, tab.cursor_byte)
+                .map(|s| (s.start, s.end))
+                .unwrap_or((0, tab.sql.len()))
+        });
+        insert_where_in_statement_span(tab, dialect, lo, hi, now_secs);
+        let editor_id = eframe::egui::Id::new(("sql_editor_text", tab.id));
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+    }
+}
+
+pub(super) fn build_impact_count_sql(
+    dialect: SqlDialect,
+    table_ref: &str,
+    active_schema: Option<&str>,
+) -> String {
+    let quoted = if table_ref.contains('.') {
+        table_ref
+            .split('.')
+            .map(|part| dialect.quote_ident(part))
+            .collect::<Vec<_>>()
+            .join(".")
+    } else if let Some(schema) = active_schema.filter(|s| !s.is_empty()) {
+        dialect.qualified_table(schema, table_ref)
+    } else {
+        dialect.quote_ident(table_ref)
+    };
+    format!("SELECT COUNT(*) FROM {quoted}")
+}
+
+pub(super) fn collect_flagged_unsafe_dml(statements: &[String]) -> Vec<FlaggedUnsafeDml> {
+    statements
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, stmt)| {
+            let safety = analyze_statement(stmt);
+            safety.unsafe_dml.map(|kind| FlaggedUnsafeDml {
+                stmt_index: idx + 1,
+                kind,
+                table: safety.affected_table,
+                sql: stmt.trim().to_string(),
+                impact: ImpactCountStatus::Unavailable,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn insert_where_in_statement_span(
+    tab: &mut QueryTab,
+    dialect: SqlDialect,
+    span_start: usize,
+    span_end: usize,
+    now_secs: f64,
+) -> bool {
+    let mut lo = span_start.min(tab.sql.len());
+    let mut hi = span_end.min(tab.sql.len()).max(lo);
+    while lo > 0 && !tab.sql.is_char_boundary(lo) {
+        lo -= 1;
+    }
+    while hi < tab.sql.len() && !tab.sql.is_char_boundary(hi) {
+        hi += 1;
+    }
+    let Some((rel_insert, replacement, rel_cursor)) = where_fix_for_statement(&tab.sql[lo..hi]) else {
+        return false;
+    };
+    if !replacement.is_empty() {
+        tab.undo_stack.record_before_edit(
+            &tab.sql,
+            tab.cursor_byte,
+            tab.selection_byte_range,
+            now_secs,
+            true,
+        );
+        let abs_insert = lo + rel_insert;
+        let old_sql = tab.sql.clone();
+        tab.sql.insert_str(abs_insert, replacement);
+        tab.fold_state.on_doc_edit(&old_sql, abs_insert, 0, replacement);
+        tab.invalidate_stale_exec_state_on_edit();
+    }
+    let abs_cursor = lo + rel_cursor;
+    tab.fold_state.unfold_enclosing_byte(&tab.sql, dialect, abs_cursor);
+    tab.cursor_byte = abs_cursor;
+    tab.selection_byte_range = None;
+    tab.pending_cursor_range = Some((abs_cursor, abs_cursor));
+    tab.show_sql_editor = true;
+    true
 }
 
 fn trimmed_span_start(sql: &str, start: usize, end: usize) -> usize {
@@ -461,4 +634,57 @@ fn trimmed_span_end(sql: &str, start: usize, end: usize) -> usize {
             lo + off + ch_len
         })
         .unwrap_or(hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cottondata_sql::UnsafeDmlKind;
+
+    #[test]
+    fn collects_only_unsafe_update_and_delete_statements() {
+        let stmts = vec![
+            "SELECT * FROM users".to_string(),
+            "UPDATE users SET active = 0".to_string(),
+            "UPDATE users SET active = 1 WHERE id = 5".to_string(),
+            "DELETE FROM logs".to_string(),
+            "DELETE FROM logs WHERE id < 10".to_string(),
+        ];
+        let flagged = collect_flagged_unsafe_dml(&stmts);
+        assert_eq!(flagged.len(), 2);
+        assert_eq!(flagged[0].stmt_index, 2);
+        assert_eq!(flagged[0].kind, UnsafeDmlKind::UpdateWithoutWhere);
+        assert_eq!(flagged[0].table.as_deref(), Some("users"));
+        assert_eq!(flagged[1].stmt_index, 4);
+        assert_eq!(flagged[1].kind, UnsafeDmlKind::DeleteWithoutWhere);
+        assert_eq!(flagged[1].table.as_deref(), Some("logs"));
+    }
+
+    #[test]
+    fn inserts_where_in_active_statement_span_and_positions_cursor() {
+        let mut tab = QueryTab::new_console(1, None);
+        tab.sql = "SELECT 1;\nUPDATE users SET active = 0;".to_string();
+        let start = tab.sql.find("UPDATE").unwrap();
+        let end = tab.sql.len();
+        assert!(insert_where_in_statement_span(&mut tab, SqlDialect::MySql, start, end, 1.0));
+        assert_eq!(tab.sql, "SELECT 1;\nUPDATE users SET active = 0 WHERE ;");
+        assert_eq!(tab.cursor_byte, tab.sql.len() - 1);
+        assert!(!insert_where_in_statement_span(&mut tab, SqlDialect::MySql, 0, 8, 2.0));
+    }
+
+    #[test]
+    fn builds_impact_count_sql_with_proper_quoting() {
+        assert_eq!(
+            build_impact_count_sql(SqlDialect::MySql, "user_data", Some("mms_dev")),
+            "SELECT COUNT(*) FROM `mms_dev`.`user_data`"
+        );
+        assert_eq!(
+            build_impact_count_sql(SqlDialect::PostgreSql, "public.users", Some("other")),
+            "SELECT COUNT(*) FROM \"public\".\"users\""
+        );
+        assert_eq!(
+            build_impact_count_sql(SqlDialect::Sqlite, "users", None),
+            "SELECT COUNT(*) FROM \"users\""
+        );
+    }
 }

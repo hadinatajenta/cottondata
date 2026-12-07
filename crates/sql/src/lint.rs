@@ -620,8 +620,32 @@ fn check_syntax_and_clauses(
     let mut top_select_idx: Option<usize> = None;
     let mut top_from_idx: Option<usize> = None;
     let mut top_where_idx: Option<usize> = None;
-    let mut has_top_where = false;
-    let is_dml_write = first.text.eq_ignore_ascii_case("UPDATE") || first.text.eq_ignore_ascii_case("DELETE");
+    let main_verb_idx = if is_word_ci(first, "WITH") {
+        let mut d = 0usize;
+        let mut found = None;
+        for (idx, tok) in sig.iter().enumerate().skip(1) {
+            if tok.text == "(" {
+                d += 1;
+            } else if tok.text == ")" {
+                d = d.saturating_sub(1);
+            } else if d == 0
+                && is_any_word_ci(
+                    tok,
+                    &[
+                        "SELECT", "TABLE", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
+                    ],
+                )
+            {
+                found = Some(idx);
+                break;
+            }
+        }
+        found
+    } else {
+        Some(0)
+    };
+    let dml_verb_idx = main_verb_idx.filter(|&idx| is_any_word_ci(sig[idx], &["UPDATE", "DELETE"]));
+    let mut dml_where_idx: Option<usize> = None;
 
     let mut i = 0usize;
     while i < sig.len() {
@@ -718,9 +742,11 @@ fn check_syntax_and_clauses(
                 top_from_idx = Some(i);
                 in_predicate_clause = false;
             } else if is_word_ci(tok, "WHERE") {
-                has_top_where = true;
                 if top_where_idx.is_none() {
                     top_where_idx = Some(i);
+                }
+                if dml_where_idx.is_none() && dml_verb_idx.is_some_and(|v| i > v) {
+                    dml_where_idx = Some(i);
                 }
                 in_predicate_clause = true;
             } else if is_any_word_ci(tok, &["HAVING", "ON", "WHEN"]) {
@@ -827,23 +853,91 @@ fn check_syntax_and_clauses(
         }
     }
 
-    if is_dml_write && !has_top_where && sig.len() >= 2 {
-        let verb = first.text.to_ascii_uppercase();
-        let stmt_end = sig.last().map(|t| t.end).unwrap_or(sql.len());
-        out.push(SqlDiagnostic {
-            start_byte: first.start,
-            end_byte: first.end,
-            severity: SqlDiagSeverity::Warning,
-            source: SqlDiagSource::StaticLint,
-            message: format!("`{verb}` statement without a `WHERE` clause affects every row"),
-            recommendation: Some("Add a `WHERE` predicate before running to avoid unintended bulk changes.".into()),
-            fixes: vec![SqlQuickFix {
-                title: "Append ` WHERE `".into(),
-                start_byte: stmt_end,
-                end_byte: stmt_end,
-                replacement: " WHERE ".into(),
-            }],
-        });
+    if let Some(v_idx) = dml_verb_idx {
+        if sig.len() > v_idx + 1 {
+            let v_tok = sig[v_idx];
+            let verb = v_tok.text.to_ascii_uppercase();
+            if let Some(w_idx) = dml_where_idx {
+                let is_empty_where = match sig.get(w_idx + 1) {
+                    None => true,
+                    Some(next) => {
+                        next.text == ";"
+                            || is_any_word_ci(
+                                next,
+                                &[
+                                    "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH",
+                                    "RETURNING", "OUTPUT", "UNION", "INTERSECT", "EXCEPT", "FOR",
+                                    "WINDOW", "OPTION", "INTO",
+                                ],
+                            )
+                    }
+                };
+                if is_empty_where {
+                    let w_tok = sig[w_idx];
+                    let fixes = if sql
+                        .get(w_tok.end..)
+                        .is_some_and(|tail| tail.starts_with(char::is_whitespace))
+                    {
+                        Vec::new()
+                    } else {
+                        vec![SqlQuickFix {
+                            title: "Add space after `WHERE`".into(),
+                            start_byte: w_tok.end,
+                            end_byte: w_tok.end,
+                            replacement: " ".into(),
+                        }]
+                    };
+                    out.push(SqlDiagnostic {
+                        start_byte: w_tok.start,
+                        end_byte: w_tok.end,
+                        severity: SqlDiagSeverity::Warning,
+                        source: SqlDiagSource::StaticLint,
+                        message: format!("`WHERE` clause is empty — `{verb}` will affect every row"),
+                        recommendation: Some("Add a filter condition after `WHERE` before running.".into()),
+                        fixes,
+                    });
+                }
+            } else {
+                let mut depth = 0usize;
+                let mut insert_byte = sig.last().map(|t| t.end).unwrap_or(sql.len());
+                for k in (v_idx + 1)..sig.len() {
+                    let t = sig[k];
+                    if t.text == "(" {
+                        depth += 1;
+                    } else if t.text == ")" {
+                        depth = depth.saturating_sub(1);
+                    } else if depth == 0
+                        && (t.text == ";"
+                            || is_any_word_ci(
+                                t,
+                                &[
+                                    "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH",
+                                    "RETURNING", "OUTPUT", "FOR", "OPTION",
+                                ],
+                            ))
+                    {
+                        insert_byte = sig[k - 1].end;
+                        break;
+                    }
+                }
+                out.push(SqlDiagnostic {
+                    start_byte: v_tok.start,
+                    end_byte: v_tok.end,
+                    severity: SqlDiagSeverity::Warning,
+                    source: SqlDiagSource::StaticLint,
+                    message: format!("`{verb}` statement without a `WHERE` clause affects every row"),
+                    recommendation: Some(
+                        "Add a `WHERE` predicate before running to avoid unintended bulk changes.".into(),
+                    ),
+                    fixes: vec![SqlQuickFix {
+                        title: "Insert ` WHERE `".into(),
+                        start_byte: insert_byte,
+                        end_byte: insert_byte,
+                        replacement: " WHERE ".into(),
+                    }],
+                });
+            }
+        }
     }
 }
 
@@ -1572,5 +1666,30 @@ mod tests {
         .expect("resolved");
         assert_eq!(&sql[resolved.start_byte..resolved.end_byte], "psw_resend_audit");
         assert_eq!(resolved.fixes[0].replacement, "FROM ");
+    }
+
+    #[test]
+    fn flags_unsafe_update_and_delete_across_ctes_subqueries_and_empty_where() {
+        let cte_del = "WITH old_u AS (SELECT id FROM users WHERE id > 0) DELETE FROM users ORDER BY id LIMIT 10;";
+        let diags = lint_sql(cte_del, SqlDialect::MySql, &sample_tables(), true);
+        let d = diags
+            .iter()
+            .find(|d| d.message.contains("without a `WHERE` clause"))
+            .expect("missing WHERE diagnostic on CTE DELETE");
+        let (fixed, _) = SqlDiagnostic::apply_fix(cte_del, &d.fixes[0]).expect("apply fix");
+        assert_eq!(
+            fixed,
+            "WITH old_u AS (SELECT id FROM users WHERE id > 0) DELETE FROM users WHERE  ORDER BY id LIMIT 10;"
+        );
+
+        let subq_upd = "UPDATE users SET email = (SELECT email FROM users WHERE id = 1);";
+        let subq_diags = lint_sql(subq_upd, SqlDialect::MySql, &sample_tables(), true);
+        assert!(subq_diags
+            .iter()
+            .any(|d| d.message.contains("without a `WHERE` clause")));
+
+        let empty_where = "UPDATE users SET email = 'x' WHERE;";
+        let empty_diags = lint_sql(empty_where, SqlDialect::MySql, &sample_tables(), true);
+        assert!(empty_diags.iter().any(|d| d.message.contains("`WHERE` clause is empty")));
     }
 }

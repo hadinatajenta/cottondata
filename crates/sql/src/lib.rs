@@ -7,6 +7,7 @@ pub mod lexer;
 pub mod lint;
 pub mod paging;
 pub mod params;
+pub mod read_only;
 pub mod safety;
 
 pub use complete::{CompletionItem, CompletionKind, CompletionProvider, SchemaTableHint};
@@ -36,4 +37,8 @@ pub use params::{
     extract_query_params, format_param_literal, query_param_fingerprint, ParamBinding,
     ParamValueKind, QueryParamSpec,
 };
-pub use safety::{analyze_statement, is_explainable_statement, StatementSafety, WriteClass};
+pub use read_only::find_read_only_violation;
+pub use safety::{
+    analyze_statement, is_explainable_statement, where_fix_for_statement, StatementSafety,
+    UnsafeDmlKind, WhereClauseStatus, WriteClass,
+};

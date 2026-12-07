@@ -59,6 +59,10 @@ pub enum SlotCmd {
         table: String,
         filter_sort: PageFilterSort,
     },
+    CountImpactedRows {
+        check_id: u64,
+        queries: Vec<(usize, String)>,
+    },
     SubmitMutations {
         tab_id: u64,
         statements: Vec<String>,
@@ -136,6 +140,10 @@ pub enum WorkerEvent {
     RowCountLoaded {
         tab_id: u64,
         total_rows: u64,
+    },
+    ImpactedRowCountsLoaded {
+        check_id: u64,
+        counts: Vec<(usize, Option<u64>)>,
     },
     MutationsSubmitted {
         slot: ServerSlotId,
@@ -1013,6 +1021,25 @@ fn slot_worker_loop(
                     ),
                     Err(error) => emit(&tx, &ctx, WorkerEvent::Error { slot, tab_id: Some(tab_id), error }),
                 }
+            }
+            SlotCmd::CountImpactedRows { check_id, queries } => {
+                let counts = if let Some(sess) = session.as_mut() {
+                    queries
+                        .into_iter()
+                        .map(|(stmt_idx, sql)| {
+                            let count = match sess.execute_sql(&sql, 1) {
+                                Ok(QueryOutcome::Rows(page)) => {
+                                    page.cell_str(0, 0).and_then(|s| s.parse::<u64>().ok())
+                                }
+                                _ => None,
+                            };
+                            (stmt_idx, count)
+                        })
+                        .collect()
+                } else {
+                    queries.into_iter().map(|(stmt_idx, _)| (stmt_idx, None)).collect()
+                };
+                emit(&tx, &ctx, WorkerEvent::ImpactedRowCountsLoaded { check_id, counts });
             }
             SlotCmd::SubmitMutations { tab_id, statements } => {
                 let Some(sess) = session.as_mut() else {

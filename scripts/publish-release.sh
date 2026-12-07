@@ -8,8 +8,10 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 TAG="v${VERSION}"
 REPO="hadinatajenta/cottondata"
 
-echo "==> Building macOS release bundle for ${TAG}..."
-./scripts/bundle-macos.sh
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  echo "==> Building macOS release bundle for ${TAG}..."
+  ./scripts/bundle-macos.sh
+fi
 
 SUMS_PATH="dist/SHA256SUMS.txt"
 shopt -s nullglob

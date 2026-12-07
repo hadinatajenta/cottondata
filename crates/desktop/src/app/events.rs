@@ -4,7 +4,7 @@ use super::row_selection::RowSelection;
 use super::server_form::ConnectionTestState;
 use super::sql_fold::{fnv1a64 as fold_fnv1a64, QueryExecOutcome};
 use super::update_modal::UpdateStatus;
-use super::CottonDataApp;
+use super::{CottonDataApp, ImpactCountStatus};
 use crate::updater::ApplyOutcome;
 use crate::worker::{SlotCmd, WorkerEvent};
 use cottondata_core::ConnectionStatus;
@@ -286,6 +286,13 @@ impl CottonDataApp {
                                             .zip(page.columns.iter())
                                             .all(|(previous, current)| previous.name == current.name)
                                 });
+                                let page_col_count = page.columns.len();
+                                if !columns_unchanged {
+                                    tab.pinned_columns.clear();
+                                } else {
+                                    tab.pinned_columns.retain(|&c| c < page_col_count);
+                                }
+                                let preserved_pins = tab.pinned_columns.clone();
                                 let page_arc = Arc::new(page);
                                 if tab.result_sets.len() > 1 && tab.active_result_idx < tab.result_sets.len() {
                                     let idx = tab.active_result_idx;
@@ -295,6 +302,7 @@ impl CottonDataApp {
                                         status_msg,
                                         mutator: StagedMutator::new(),
                                         column_widths: Vec::new(),
+                                        pinned_columns: preserved_pins,
                                         selected_cell: None,
                                         row_selection: RowSelection::default(),
                                         batch_size,
@@ -308,6 +316,7 @@ impl CottonDataApp {
                                         status_msg,
                                         mutator: StagedMutator::new(),
                                         column_widths: Vec::new(),
+                                        pinned_columns: preserved_pins,
                                         selected_cell: None,
                                         row_selection: RowSelection::default(),
                                         batch_size,
@@ -534,6 +543,7 @@ impl CottonDataApp {
                                         status_msg,
                                         mutator: StagedMutator::new(),
                                         column_widths: Vec::new(),
+                                        pinned_columns: Vec::new(),
                                         selected_cell: None,
                                         row_selection: RowSelection::default(),
                                         batch_size: tab.loaded_batch_size,
@@ -612,6 +622,23 @@ impl CottonDataApp {
                                 }
                             }
                             tab.page = Some(page_arc);
+                        }
+                    }
+                }
+                WorkerEvent::ImpactedRowCountsLoaded { check_id, counts } => {
+                    if let Some(guard) = self.unsafe_dml_guard_modal.as_mut() {
+                        if guard.check_id == check_id {
+                            for (stmt_idx, exact) in counts {
+                                if let Some(flagged) = guard.flagged.iter_mut().find(|f| f.stmt_index == stmt_idx) {
+                                    flagged.impact = match (exact, flagged.impact) {
+                                        (Some(n), _) => ImpactCountStatus::Exact(n),
+                                        (None, ImpactCountStatus::Checking { estimate: Some(est) }) => {
+                                            ImpactCountStatus::Estimate(est)
+                                        }
+                                        (None, _) => ImpactCountStatus::Unavailable,
+                                    };
+                                }
+                            }
                         }
                     }
                 }

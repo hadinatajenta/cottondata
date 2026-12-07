@@ -6,7 +6,7 @@ use cottondata_driver::{
     ServerHealthMetrics, SshTunnel, TableDetail,
 };
 use cottondata_grid::{CellValue, ColumnMeta, ColumnarPage};
-use cottondata_sql::{analyze_statement, has_explicit_row_limit, is_explainable_statement, is_pageable_read_query};
+use cottondata_sql::{find_read_only_violation, has_explicit_row_limit, is_explainable_statement, is_pageable_read_query};
 use mysql::consts::{ColumnFlags, ColumnType};
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder, SslOpts, Value};
@@ -105,13 +105,15 @@ impl MySqlSession {
     }
 
     fn ensure_writable(&self, sql: &str) -> Result<(), DbError> {
-        let safety = analyze_statement(sql);
-        if self.read_only && !safety.allowed_in_read_only() {
-            return Err(DbError::message(
-                "Blocked by server Read-Only protection. Disable Read-Only on this server slot to execute writes.",
-            ));
+        if !self.read_only {
+            return Ok(());
         }
-        Ok(())
+        match find_read_only_violation(sql) {
+            Some(reason) => Err(DbError::message(format!(
+                "Blocked by server Read-Only protection: {reason}. Disable Read-Only on this server slot to execute writes."
+            ))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -354,7 +356,7 @@ impl DatabaseSession for MySqlSession {
                 self.runtime.version
             )));
         }
-        if analyze && self.read_only && !analyze_statement(sql).allowed_in_read_only() {
+        if analyze && self.read_only && find_read_only_violation(sql).is_some() {
             return Err(DbError::message(
                 "EXPLAIN ANALYZE executes the query and is blocked for write statements in Read-Only mode.",
             ));

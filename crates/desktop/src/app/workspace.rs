@@ -2,7 +2,7 @@ use super::query_tab::BottomDeckTab;
 use super::{CottonDataApp, ToastKind};
 use crate::theme::{Palette, GUTTER, RADIUS_CARD, RADIUS_CONTROL};
 use crate::ui_kit::{banner, caption, card_frame, document_tab, icon, icon_button, icon_text, underline_tab};
-use eframe::egui::{self, CornerRadius, Margin, Shape, Stroke};
+use eframe::egui::{self, text::CCursor, text::CCursorRange, CornerRadius, Margin, Shape, Stroke};
 use std::time::{Duration, Instant};
 
 const RESULT_TABS: [(BottomDeckTab, &str, &str); 6] = [
@@ -131,10 +131,22 @@ impl CottonDataApp {
     }
 
     fn render_document_tabs(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        enum TabContextAction {
+            StartRename(usize),
+            Duplicate(usize),
+            NewConsole,
+            Close(usize),
+            CloseOthers(usize),
+            CloseToRight(usize),
+        }
+
         let strip_background = ui.painter().add(Shape::Noop);
         let mut clicked_tab = None;
         let mut closed_tab = None;
         let mut is_new_console_requested = false;
+        let mut ctx_action: Option<TabContextAction> = None;
+        let mut commit_rename: Option<(u64, String)> = None;
+        let mut cancel_rename = false;
 
         let strip = egui::Frame::new()
             .inner_margin(Margin {
@@ -152,12 +164,63 @@ impl CottonDataApp {
                         .max_width(ui.available_width() - 32.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let is_closable = self.tabs.len() > 1;
+                                let tab_count = self.tabs.len();
+                                let is_closable = tab_count > 1;
                                 for (idx, tab) in self.tabs.iter().enumerate() {
-                                    let glyph = if tab.bound_table.is_some() {
-                                        icon::TABLE
-                                    } else {
+                                    let is_renaming = self
+                                        .tab_rename_state
+                                        .as_ref()
+                                        .is_some_and(|(id, _, _)| *id == tab.id);
+                                    if is_renaming {
+                                        if let Some((rename_id, draft, needs_focus)) =
+                                            self.tab_rename_state.as_mut()
+                                        {
+                                            let rename_id = *rename_id;
+                                            let frame_resp = egui::Frame::new()
+                                                .fill(palette.bg_card)
+                                                .stroke(Stroke::new(1.0, palette.accent))
+                                                .corner_radius(CornerRadius {
+                                                    nw: 8,
+                                                    ne: 8,
+                                                    sw: 0,
+                                                    se: 0,
+                                                })
+                                                .inner_margin(Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    let input_id = egui::Id::new(("tab_rename_input", rename_id));
+                                                    let mut output = egui::TextEdit::singleline(draft)
+                                                        .id(input_id)
+                                                        .desired_width(136.0)
+                                                        .frame(false)
+                                                        .show(ui);
+                                                    if *needs_focus {
+                                                        output.response.request_focus();
+                                                        let char_len = draft.chars().count();
+                                                        output.state.cursor.set_char_range(Some(CCursorRange::two(
+                                                            CCursor::new(0),
+                                                            CCursor::new(char_len),
+                                                        )));
+                                                        output.state.store(ui.ctx(), input_id);
+                                                        *needs_focus = false;
+                                                    } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                        cancel_rename = true;
+                                                    } else if (output.response.has_focus()
+                                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                                        || output.response.lost_focus()
+                                                    {
+                                                        commit_rename = Some((rename_id, draft.clone()));
+                                                    }
+                                                });
+                                            let _ = frame_resp;
+                                        }
+                                        continue;
+                                    }
+
+                                    let is_console = tab.bound_table.is_none();
+                                    let glyph = if is_console {
                                         icon::TERMINAL_WINDOW
+                                    } else {
+                                        icon::TABLE
                                     };
                                     let dirty_mark = if tab.mutator.has_changes() { "• " } else { "" };
                                     let label = match tab.slot {
@@ -177,20 +240,134 @@ impl CottonDataApp {
                                             let [r, g, b] = sl.profile.env_display_rgb();
                                             egui::Color32::from_rgb(r, g, b)
                                         });
-                                    let response = document_tab(
-                                        ui,
-                                        palette,
-                                        glyph,
-                                        &label,
-                                        idx == self.active_tab_idx,
-                                        is_closable,
-                                        env_accent,
-                                    );
+                                    let response = ui
+                                        .push_id(tab.id, |ui| {
+                                            document_tab(
+                                                ui,
+                                                palette,
+                                                glyph,
+                                                &label,
+                                                idx == self.active_tab_idx,
+                                                is_closable,
+                                                env_accent,
+                                            )
+                                        })
+                                        .inner;
                                     if response.is_close_clicked {
                                         closed_tab = Some(idx);
+                                    } else if response.response.double_clicked() {
+                                        ctx_action = Some(TabContextAction::StartRename(idx));
                                     } else if response.is_clicked {
                                         clicked_tab = Some(idx);
                                     }
+                                    response.response.context_menu(|ui| {
+                                        ui.set_min_width(190.0);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(icon_text(
+                                                    icon::PENCIL_SIMPLE,
+                                                    palette.accent,
+                                                    "Rename tab",
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::StartRename(idx));
+                                            ui.close_menu();
+                                        }
+                                        let dup_label = if is_console {
+                                            "Duplicate console"
+                                        } else {
+                                            "Open SQL in new console"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(icon_text(
+                                                    icon::COPY,
+                                                    palette.text_muted,
+                                                    dup_label,
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::Duplicate(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(icon_text(
+                                                    icon::PLUS,
+                                                    palette.text_muted,
+                                                    "New console",
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::NewConsole);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                is_closable,
+                                                egui::Button::new(icon_text(
+                                                    icon::X,
+                                                    palette.text_muted,
+                                                    "Close tab",
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::Close(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tab_count > 1,
+                                                egui::Button::new(icon_text(
+                                                    icon::X,
+                                                    palette.text_muted,
+                                                    "Close other tabs",
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::CloseOthers(idx));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idx + 1 < tab_count,
+                                                egui::Button::new(icon_text(
+                                                    icon::X,
+                                                    palette.text_muted,
+                                                    "Close tabs to the right",
+                                                    palette.text_primary,
+                                                    13.0,
+                                                ))
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx_action = Some(TabContextAction::CloseToRight(idx));
+                                            ui.close_menu();
+                                        }
+                                    });
                                 }
                             });
                         });
@@ -217,11 +394,52 @@ impl CottonDataApp {
             ]),
         );
 
-        if let Some(idx) = clicked_tab {
-            self.activate_tab(idx);
+        if cancel_rename {
+            self.tab_rename_state = None;
+        } else if let Some((tab_id, new_title)) = commit_rename {
+            self.tab_rename_state = None;
+            let trimmed = new_title.trim();
+            if !trimmed.is_empty() {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = trimmed.to_string();
+                }
+                self.persist_sessions_now();
+            }
         }
-        if let Some(idx) = closed_tab {
-            self.close_tab(idx);
+
+        if let Some(action) = ctx_action {
+            match action {
+                TabContextAction::StartRename(idx) => {
+                    if let Some(tab) = self.tabs.get(idx) {
+                        let id = tab.id;
+                        let title = tab.title.clone();
+                        self.activate_tab(idx);
+                        self.tab_rename_state = Some((id, title, true));
+                    }
+                }
+                TabContextAction::Duplicate(idx) => {
+                    self.duplicate_console_tab(idx);
+                }
+                TabContextAction::NewConsole => {
+                    self.open_console_tab();
+                }
+                TabContextAction::Close(idx) => {
+                    self.close_tab(idx);
+                }
+                TabContextAction::CloseOthers(idx) => {
+                    self.close_other_tabs(idx);
+                }
+                TabContextAction::CloseToRight(idx) => {
+                    self.close_tabs_to_right(idx);
+                }
+            }
+        } else {
+            if let Some(idx) = clicked_tab {
+                self.activate_tab(idx);
+            }
+            if let Some(idx) = closed_tab {
+                self.close_tab(idx);
+            }
         }
         if is_new_console_requested {
             self.open_console_tab();

@@ -11,7 +11,7 @@ use cottondata_driver::{
 };
 use cottondata_grid::ColumnMeta;
 use cottondata_sql::{
-    analyze_statement, has_explicit_row_limit, is_pageable_read_query, strip_trailing_terminator, WriteClass,
+    analyze_statement, find_read_only_violation, has_explicit_row_limit, is_pageable_read_query, strip_trailing_terminator, WriteClass,
 };
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -82,12 +82,15 @@ impl MssqlSession {
     }
 
     fn ensure_writable(&self, sql: &str) -> Result<(), DbError> {
-        if self.read_only && !analyze_statement(sql).allowed_in_read_only() {
-            return Err(DbError::message(
-                "Blocked by server Read-Only protection. Disable Read-Only on this server slot to execute writes.",
-            ));
+        if !self.read_only {
+            return Ok(());
         }
-        Ok(())
+        match find_read_only_violation(sql) {
+            Some(reason) => Err(DbError::message(format!(
+                "Blocked by server Read-Only protection: {reason}. Disable Read-Only on this server slot to execute writes."
+            ))),
+            None => Ok(()),
+        }
     }
 }
 

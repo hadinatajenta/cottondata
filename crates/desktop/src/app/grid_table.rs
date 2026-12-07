@@ -141,6 +141,7 @@ impl CottonDataApp {
                                     row_selection: &tab.row_selection,
                                     selected_row_count: tab.row_selection.sorted_rows_below(page.row_count).len(),
                                     column_widths: &tab.column_widths,
+                                    pinned_columns: &tab.pinned_columns,
                                     order_by: active_order_by.as_ref(),
                                     is_sortable,
                                     editability: &editability,
@@ -166,6 +167,12 @@ impl CottonDataApp {
                     }
                     if interaction.reset_column_widths {
                         tab.column_widths.clear();
+                    }
+                    if let Some(col_idx) = interaction.toggle_pin_column {
+                        tab.toggle_pin_column(col_idx);
+                    }
+                    if interaction.unpin_all_columns {
+                        tab.pinned_columns.clear();
                     }
                     if let Some((col_idx, dir)) = interaction.header_sort_override.filter(|_| is_sortable) {
                         if let Some(col) = page.columns.get(col_idx) {

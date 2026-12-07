@@ -20,7 +20,7 @@ Every block is non-interactive, needs no `sudo` unless noted, and ends with a ch
 |---|---|---|---|
 | macOS 12+ | Apple Silicon (`arm64`) | Prebuilt release | [macOS Apple Silicon](#macos-apple-silicon-prebuilt) |
 | macOS 12+ | Intel (`x86_64`) | Prebuilt release / source | [macOS Intel](#macos-intel-build-from-source) |
-| Linux | `x86_64` or `aarch64` | Build from source | [Linux](#linux-build-from-source) |
+| Linux | `x86_64` or `aarch64` | Prebuilt release / source | [Linux](#linux-build-from-source) |
 | Windows 10/11 | `x86_64` | Prebuilt release | [Windows](#windows-prebuilt) |
 
 Detect the platform:
@@ -43,7 +43,9 @@ prebuilt_assets:
   macos_x64_zip: https://github.com/hadinatajenta/cottondata/releases/latest/download/CottonData-macos-x64.zip
   macos_x64_dmg: https://github.com/hadinatajenta/cottondata/releases/latest/download/CottonData-macos-x64.dmg
   windows_x64_zip: https://github.com/hadinatajenta/cottondata/releases/latest/download/CottonData-windows-x64.zip
-prebuilt_platforms: [macos-arm64, macos-x86_64, windows-x86_64]
+  linux_x64_tar_gz: https://github.com/hadinatajenta/cottondata/releases/latest/download/CottonData-linux-x64.tar.gz
+  linux_arm64_tar_gz: https://github.com/hadinatajenta/cottondata/releases/latest/download/CottonData-linux-arm64.tar.gz
+prebuilt_platforms: [macos-arm64, macos-x86_64, windows-x86_64, linux-x86_64, linux-aarch64]
 build_from_source_platforms: [macos-x86_64, linux-x86_64, linux-aarch64, windows-x86_64]
 minimum_rust: "1.88"
 gui_binary: CottonData            # CottonData.exe on Windows
@@ -306,7 +308,9 @@ cottondata-cli servers remove local-db
 | `servers add <name> <host[:port]> <user> [schema]` | `--engine mysql\|mssql` (default `mysql`), `--prod`, `--staging`, `--dev` (environment tag), `--ro` (Read-Only Guard), `--tls-disabled`, `--tls-required` |
 | `servers remove <name-or-slot>` | none |
 | `schema <server>` | `--database <name>` (or `--schema`), `--detail` (indexes and foreign keys), `--format json\|text`, `--out <path>` |
-| `query <server> <sql>` | `--limit N` (default `500`), `--format csv\|jsonl\|json\|sql` (default `csv`) |
+| `query <server> <sql>` | `--limit N` (default `500`), `--format csv\|jsonl\|json\|sql` (default `csv`), `--allow-write` (lift the CLI's default Read-Only Guard; a slot marked `--ro` stays read-only) |
+
+`query` runs under the Read-Only Guard by default, so scripts and AI agents cannot change data unless `--allow-write` is passed. The guard checks every statement in the script, rejects MySQL executable comments (`/*! ... */`), `SELECT ... INTO`, `SET GLOBAL`/`SET TRANSACTION`, and any write keyword anywhere in the text, so a read query that mentions such a word (for example in a string literal) is also refused.
 
 Full usage: `cottondata-cli help`.
 

@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 cottondata-core.workspace = true
 cottondata-grid.workspace = true
+rustls.workspace = true

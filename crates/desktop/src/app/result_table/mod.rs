@@ -32,6 +32,7 @@ pub(super) struct ResultTableView<'a> {
     pub(super) row_selection: &'a RowSelection,
     pub(super) selected_row_count: usize,
     pub(super) column_widths: &'a [f32],
+    pub(super) pinned_columns: &'a [usize],
     pub(super) order_by: Option<&'a (String, SortDirection)>,
     pub(super) is_sortable: bool,
     pub(super) editability: &'a Editability,
@@ -39,6 +40,9 @@ pub(super) struct ResultTableView<'a> {
 }
 
 impl<'a> ResultTableView<'a> {
+    pub(super) fn is_column_pinned(&self, column: usize) -> bool {
+        self.pinned_columns.contains(&column)
+    }
     pub(super) fn outbound_fk_for_column(&self, column: usize) -> Option<&'a ForeignKeyInfo> {
         let detail = self.table_detail?;
         let col_meta = self.page.columns.get(column)?;
@@ -133,6 +137,8 @@ pub(super) enum TableAction {
     },
     CopyRows(ExportFormat),
     SelectAll,
+    TogglePinColumn(usize),
+    UnpinAllColumns,
 }
 
 #[derive(Default)]
@@ -142,6 +148,8 @@ pub(super) struct ResultTableInteraction {
     pub(super) header_sort_override: Option<(usize, Option<SortDirection>)>,
     pub(super) autofit_all_columns: bool,
     pub(super) reset_column_widths: bool,
+    pub(super) toggle_pin_column: Option<usize>,
+    pub(super) unpin_all_columns: bool,
     pub(super) resized_column: Option<(usize, f32)>,
     pub(super) autofit_column: Option<usize>,
     pub(super) reached_scroll_bottom: bool,
@@ -220,238 +228,133 @@ pub(super) fn render_result_table(
     interaction
 }
 
-fn visible_columns<'a>(ui: &Ui, row_rect: Rect, view: &'a ResultTableView) -> impl Iterator<Item = (usize, Rect)> + 'a {
-    let clip = ui.clip_rect();
-    let mut column_left = row_rect.left() + ROW_NUMBER_WIDTH;
-    view.column_widths
-        .iter()
-        .enumerate()
-        .map(move |(column_index, width)| {
-            let cell_rect = Rect::from_min_size(
-                egui::pos2(column_left, row_rect.top()),
-                egui::vec2(*width, row_rect.height()),
-            );
-            column_left += width;
-            (column_index, cell_rect)
-        })
-        .filter(move |(_, cell_rect)| cell_rect.right() >= clip.left() && cell_rect.left() <= clip.right())
+struct RowColumnLayout {
+    frozen_origin_x: f32,
+    frozen_right_x: f32,
+    offset_x: f32,
+    pinned: Vec<(usize, Rect)>,
+    unpinned: Vec<(usize, Rect)>,
+}
+
+fn compute_row_column_layout(
+    row_rect: Rect,
+    clip: Rect,
+    column_widths: &[f32],
+    pinned_columns: &[usize],
+) -> RowColumnLayout {
+    let offset_x = (clip.left() - row_rect.left()).max(0.0);
+    let frozen_origin_x = row_rect.left() + offset_x;
+
+    let mut pinned = Vec::with_capacity(pinned_columns.len());
+    let mut px = frozen_origin_x + ROW_NUMBER_WIDTH;
+    for &col_idx in pinned_columns {
+        if let Some(&width) = column_widths.get(col_idx) {
+            let rect = Rect::from_min_size(egui::pos2(px, row_rect.top()), egui::vec2(width, row_rect.height()));
+            pinned.push((col_idx, rect));
+            px += width;
+        }
+    }
+    let frozen_right_x = px;
+    let frozen_total_w = frozen_right_x - frozen_origin_x;
+
+    let mut unpinned = Vec::with_capacity(column_widths.len());
+    let mut ux = row_rect.left() + frozen_total_w;
+    for (col_idx, &width) in column_widths.iter().enumerate() {
+        if pinned_columns.contains(&col_idx) {
+            continue;
+        }
+        let rect = Rect::from_min_size(egui::pos2(ux, row_rect.top()), egui::vec2(width, row_rect.height()));
+        if rect.right() > frozen_right_x && rect.left() <= clip.right() {
+            unpinned.push((col_idx, rect));
+        }
+        ux += width;
+    }
+
+    RowColumnLayout {
+        frozen_origin_x,
+        frozen_right_x,
+        offset_x,
+        pinned,
+        unpinned,
+    }
 }
 
 fn paint_header_row(ui: &mut Ui, view: &ResultTableView, total_width: f32, interaction: &mut ResultTableInteraction) {
     let palette = view.palette;
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total_width, HEADER_HEIGHT), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(row_rect, 0.0, palette.bg_surface);
-    painter.text(
-        egui::pos2(row_rect.left() + ROW_NUMBER_WIDTH / 2.0, row_rect.center().y),
-        Align2::CENTER_CENTER,
-        icon::HASH,
-        FontId::proportional(CELL_FONT_SIZE),
-        palette.text_muted,
-    );
-
+    let base_clip = ui.clip_rect();
+    let layout = compute_row_column_layout(row_rect, base_clip, view.column_widths, view.pinned_columns);
     let mut resizing_column = None;
-    for (column_index, cell_rect) in visible_columns(ui, row_rect, view) {
-        let column = &view.page.columns[column_index];
-        let resize_rect = Rect::from_min_max(
-            egui::pos2((cell_rect.right() - 4.0).max(cell_rect.left()), cell_rect.top()),
-            egui::pos2(cell_rect.right() + 3.0, cell_rect.bottom()),
-        );
-        let resize_resp = ui.interact(
-            resize_rect,
-            ui.id().with(("header_resize", view.tab_id, column_index)),
-            Sense::click_and_drag(),
-        );
-        let is_resizing = resize_resp.hovered() || resize_resp.dragged();
-        if is_resizing {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-            resizing_column = Some(cell_rect.right() - 0.5);
-        }
-        if resize_resp.double_clicked() {
-            interaction.autofit_column = Some(column_index);
-        } else if resize_resp.dragged() {
-            let new_width = (cell_rect.width() + resize_resp.drag_delta().x).clamp(48.0, 720.0);
-            interaction.resized_column = Some((column_index, new_width));
-        }
 
-        let click_rect = Rect::from_min_max(
-            cell_rect.min,
-            egui::pos2((cell_rect.right() - 4.0).max(cell_rect.left()), cell_rect.bottom()),
-        );
-        let response = ui.interact(click_rect, ui.id().with(("header", view.tab_id, column_index)), Sense::click());
-        let active_sort_dir = match view.order_by {
-            Some((name, dir))
-                if name.eq_ignore_ascii_case(&column.name)
-                    || name.eq_ignore_ascii_case(column.sql_column_name()) =>
-            {
-                Some(*dir)
-            }
-            _ => None,
-        };
-        let is_hovered = response.hovered() && !is_resizing;
-        if active_sort_dir.is_some() {
-            ui.painter()
-                .rect_filled(cell_rect, 0.0, palette.accent_soft.gamma_multiply(0.45));
-        }
-        if is_hovered && view.is_sortable {
-            ui.painter().rect_filled(cell_rect, 0.0, palette.bg_hover);
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let (glyph, glyph_color) = if column.is_primary_key {
-            (icon::KEY, palette.warning)
-        } else {
-            (column_type_glyph(&column.type_name), palette.text_muted)
-        };
-        let sort_indicator = match active_sort_dir {
-            Some(SortDirection::Desc) => Some((icon::SORT_DESCENDING, palette.accent)),
-            Some(SortDirection::Asc) => Some((icon::SORT_ASCENDING, palette.accent)),
-            None if view.is_sortable && is_hovered => Some((icon::ARROWS_DOWN_UP, palette.text_muted)),
-            None => None,
-        };
-        let sort_reserve = if sort_indicator.is_some() {
-            SORT_ICON_RESERVE
-        } else {
-            0.0
-        };
-        let mut job = LayoutJob::default();
-        let header_font = FontId::proportional(CELL_FONT_SIZE);
-        append_text(&mut job, glyph, header_font.clone(), glyph_color, 0.0);
-        let name_color = if active_sort_dir.is_some() {
-            palette.accent
-        } else {
-            palette.text_primary
-        };
-        append_text(&mut job, &column.name, header_font, name_color, 6.0);
-        let max_label_w = (cell_rect.width() - CELL_PADDING_X * 2.0 - sort_reserve).max(12.0);
-        let galley = single_line_galley(ui, job, max_label_w);
-        let text_pos = egui::pos2(
-            cell_rect.left() + CELL_PADDING_X,
-            cell_rect.center().y - galley.size().y / 2.0,
-        );
-        ui.painter().galley(text_pos, galley, name_color);
-        if let Some((sort_glyph, sort_color)) = sort_indicator {
-            ui.painter().text(
-                egui::pos2(cell_rect.right() - CELL_PADDING_X - 5.0, cell_rect.center().y),
-                Align2::CENTER_CENTER,
-                sort_glyph,
-                FontId::proportional(12.5),
-                sort_color,
-            );
-        }
-        if active_sort_dir.is_some() {
-            ui.painter().hline(
-                cell_rect.left()..=cell_rect.right(),
-                cell_rect.bottom() - 1.5,
-                Stroke::new(2.0, palette.accent),
-            );
-        }
-        if response.clicked() {
-            interaction.clicked_header = Some(column_index);
-        }
-        response.context_menu(|ui| {
-            ui.set_min_width(200.0);
-            if view.is_sortable {
-                if ui
-                    .add(
-                        egui::Button::new(icon_text(
-                            icon::SORT_DESCENDING,
-                            palette.accent,
-                            "Sort Descending",
-                            palette.text_primary,
-                            13.0,
-                        ))
-                        .frame(false),
-                    )
-                    .clicked()
+    let unpinned_clip = base_clip.intersect(Rect::from_min_max(
+        egui::pos2(layout.frozen_right_x, row_rect.top()),
+        egui::pos2(base_clip.right(), row_rect.bottom()),
+    ));
+    if unpinned_clip.width() > 0.5 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+            ui.set_clip_rect(unpinned_clip);
+            ui.painter().rect_filled(unpinned_clip, 0.0, palette.bg_surface);
+            for &(column_index, cell_rect) in &layout.unpinned {
+                if let Some(x) = paint_header_cell(ui, view, column_index, cell_rect, unpinned_clip, false, interaction)
                 {
-                    interaction.header_sort_override = Some((column_index, Some(SortDirection::Desc)));
-                    ui.close_menu();
+                    resizing_column = Some(x);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(icon_text(
-                            icon::SORT_ASCENDING,
-                            palette.accent,
-                            "Sort Ascending",
-                            palette.text_primary,
-                            13.0,
-                        ))
-                        .frame(false),
-                    )
-                    .clicked()
-                {
-                    interaction.header_sort_override = Some((column_index, Some(SortDirection::Asc)));
-                    ui.close_menu();
-                }
-                if active_sort_dir.is_some()
-                    && ui
-                        .add(
-                            egui::Button::new(icon_text(
-                                icon::X,
-                                palette.text_muted,
-                                "Clear Sort",
-                                palette.text_primary,
-                                13.0,
-                            ))
-                            .frame(false),
-                        )
-                        .clicked()
-                {
-                    interaction.header_sort_override = Some((column_index, None));
-                    ui.close_menu();
-                }
-                ui.separator();
             }
-            if ui
-                .add(
-                    egui::Button::new(icon_text(
-                        icon::COLUMNS,
-                        palette.text_muted,
-                        "Auto-fit all columns",
-                        palette.text_primary,
-                        13.0,
-                    ))
-                    .frame(false),
-                )
-                .clicked()
-            {
-                interaction.autofit_all_columns = true;
-                ui.close_menu();
-            }
-            if ui
-                .add(
-                    egui::Button::new(icon_text(
-                        icon::ARROW_COUNTER_CLOCKWISE,
-                        palette.text_muted,
-                        "Reset column widths",
-                        palette.text_primary,
-                        13.0,
-                    ))
-                    .frame(false),
-                )
-                .clicked()
-            {
-                interaction.reset_column_widths = true;
-                ui.close_menu();
+            let stroke = Stroke::new(1.0, palette.divider);
+            for &(_, cell_rect) in &layout.unpinned {
+                ui.painter().vline(cell_rect.right() - 0.5, row_rect.y_range(), stroke);
             }
         });
-        let hover_tip = if view.is_sortable {
-            match active_sort_dir {
-                None => format!("{} · Click to sort descending · Drag right edge to resize", column.type_name),
-                Some(SortDirection::Desc) => {
-                    format!("{} · Sorted DESC — click for ascending · Drag right edge to resize", column.type_name)
-                }
-                Some(SortDirection::Asc) => {
-                    format!("{} · Sorted ASC — click to reset order · Drag right edge to resize", column.type_name)
-                }
-            }
-        } else {
-            format!("{} · Drag right edge to resize", column.type_name)
-        };
-        response.on_hover_text(hover_tip);
     }
 
-    paint_grid_lines(ui, view, row_rect);
+    let frozen_rect = Rect::from_min_max(
+        egui::pos2(layout.frozen_origin_x, row_rect.top()),
+        egui::pos2(layout.frozen_right_x, row_rect.bottom()),
+    );
+    let frozen_clip = base_clip.intersect(frozen_rect);
+    if frozen_clip.width() > 0.5 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(frozen_rect), |ui| {
+            ui.set_clip_rect(frozen_clip);
+            ui.painter().rect_filled(frozen_rect, 0.0, palette.bg_surface);
+            ui.painter().text(
+                egui::pos2(layout.frozen_origin_x + ROW_NUMBER_WIDTH / 2.0, row_rect.center().y),
+                Align2::CENTER_CENTER,
+                icon::HASH,
+                FontId::proportional(CELL_FONT_SIZE),
+                palette.text_muted,
+            );
+            for &(column_index, cell_rect) in &layout.pinned {
+                if let Some(x) = paint_header_cell(ui, view, column_index, cell_rect, frozen_clip, true, interaction) {
+                    resizing_column = Some(x);
+                }
+            }
+            let stroke = Stroke::new(1.0, palette.divider);
+            ui.painter().vline(
+                layout.frozen_origin_x + ROW_NUMBER_WIDTH - 0.5,
+                row_rect.y_range(),
+                stroke,
+            );
+            for &(_, cell_rect) in &layout.pinned {
+                ui.painter().vline(cell_rect.right() - 0.5, row_rect.y_range(), stroke);
+            }
+        });
+    }
+
+    if !layout.pinned.is_empty() && layout.frozen_right_x <= base_clip.right() {
+        ui.painter().vline(
+            layout.frozen_right_x - 0.5,
+            row_rect.y_range(),
+            Stroke::new(1.5, palette.border),
+        );
+        if layout.offset_x > 1.0 {
+            let shadow_rect = Rect::from_min_max(
+                egui::pos2(layout.frozen_right_x, row_rect.top()),
+                egui::pos2((layout.frozen_right_x + 4.0).min(base_clip.right()), row_rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(shadow_rect, 0.0, egui::Color32::from_black_alpha(18));
+        }
+    }
     if let Some(x) = resizing_column {
         ui.painter().vline(x, row_rect.y_range(), Stroke::new(2.0, palette.accent));
     }
@@ -460,6 +363,286 @@ fn paint_header_row(ui: &mut Ui, view: &ResultTableView, total_width: f32, inter
         row_rect.bottom() - 0.5,
         Stroke::new(1.0, palette.border),
     );
+}
+
+fn paint_header_cell(
+    ui: &mut Ui,
+    view: &ResultTableView,
+    column_index: usize,
+    cell_rect: Rect,
+    clip_bounds: Rect,
+    is_pinned: bool,
+    interaction: &mut ResultTableInteraction,
+) -> Option<f32> {
+    let palette = view.palette;
+    let column = &view.page.columns[column_index];
+    let mut resizing_x = None;
+
+    let resize_rect = Rect::from_min_max(
+        egui::pos2((cell_rect.right() - 4.0).max(cell_rect.left()), cell_rect.top()),
+        egui::pos2(cell_rect.right() + 3.0, cell_rect.bottom()),
+    )
+    .intersect(clip_bounds);
+    let mut is_resizing = false;
+    if resize_rect.width() > 0.5 {
+        let resize_resp = ui.interact(
+            resize_rect,
+            ui.id().with(("header_resize", view.tab_id, column_index)),
+            Sense::click_and_drag(),
+        );
+        is_resizing = resize_resp.hovered() || resize_resp.dragged();
+        if is_resizing {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            resizing_x = Some(cell_rect.right() - 0.5);
+        }
+        if resize_resp.double_clicked() {
+            interaction.autofit_column = Some(column_index);
+        } else if resize_resp.dragged() {
+            let new_width = (cell_rect.width() + resize_resp.drag_delta().x).clamp(48.0, 720.0);
+            interaction.resized_column = Some((column_index, new_width));
+        }
+    }
+
+    let click_rect = Rect::from_min_max(
+        cell_rect.min,
+        egui::pos2((cell_rect.right() - 4.0).max(cell_rect.left()), cell_rect.bottom()),
+    )
+    .intersect(clip_bounds);
+    if click_rect.width() <= 0.5 {
+        return resizing_x;
+    }
+    let response = ui.interact(
+        click_rect,
+        ui.id().with(("header", view.tab_id, column_index)),
+        Sense::click(),
+    );
+    let active_sort_dir = match view.order_by {
+        Some((name, dir))
+            if name.eq_ignore_ascii_case(&column.name)
+                || name.eq_ignore_ascii_case(column.sql_column_name()) =>
+        {
+            Some(*dir)
+        }
+        _ => None,
+    };
+    let is_hovered = response.hovered() && !is_resizing;
+    if active_sort_dir.is_some() {
+        ui.painter()
+            .rect_filled(cell_rect, 0.0, palette.accent_soft.gamma_multiply(0.45));
+    } else if is_pinned {
+        ui.painter()
+            .rect_filled(cell_rect, 0.0, palette.accent_soft.gamma_multiply(0.18));
+    }
+    if is_hovered && view.is_sortable {
+        ui.painter().rect_filled(cell_rect, 0.0, palette.bg_hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let (glyph, glyph_color) = if column.is_primary_key {
+        (icon::KEY, palette.warning)
+    } else {
+        (column_type_glyph(&column.type_name), palette.text_muted)
+    };
+    let sort_indicator = match active_sort_dir {
+        Some(SortDirection::Desc) => Some((icon::SORT_DESCENDING, palette.accent)),
+        Some(SortDirection::Asc) => Some((icon::SORT_ASCENDING, palette.accent)),
+        None if view.is_sortable && is_hovered => Some((icon::ARROWS_DOWN_UP, palette.text_muted)),
+        None => None,
+    };
+    let sort_reserve = if sort_indicator.is_some() {
+        SORT_ICON_RESERVE
+    } else {
+        0.0
+    };
+    let pin_reserve = if is_pinned { 15.0 } else { 0.0 };
+    let mut job = LayoutJob::default();
+    let header_font = FontId::proportional(CELL_FONT_SIZE);
+    append_text(&mut job, glyph, header_font.clone(), glyph_color, 0.0);
+    let name_color = if active_sort_dir.is_some() {
+        palette.accent
+    } else {
+        palette.text_primary
+    };
+    append_text(&mut job, &column.name, header_font, name_color, 6.0);
+    let max_label_w = (cell_rect.width() - CELL_PADDING_X * 2.0 - sort_reserve - pin_reserve).max(12.0);
+    let galley = single_line_galley(ui, job, max_label_w);
+    let text_pos = egui::pos2(
+        cell_rect.left() + CELL_PADDING_X,
+        cell_rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(text_pos, galley, name_color);
+    if is_pinned {
+        let pin_x = cell_rect.right() - CELL_PADDING_X - 5.0 - sort_reserve;
+        ui.painter().text(
+            egui::pos2(pin_x, cell_rect.center().y),
+            Align2::CENTER_CENTER,
+            icon::PUSH_PIN,
+            FontId::proportional(11.0),
+            palette.accent,
+        );
+    }
+    if let Some((sort_glyph, sort_color)) = sort_indicator {
+        ui.painter().text(
+            egui::pos2(cell_rect.right() - CELL_PADDING_X - 5.0, cell_rect.center().y),
+            Align2::CENTER_CENTER,
+            sort_glyph,
+            FontId::proportional(12.5),
+            sort_color,
+        );
+    }
+    if active_sort_dir.is_some() {
+        ui.painter().hline(
+            cell_rect.left()..=cell_rect.right(),
+            cell_rect.bottom() - 1.5,
+            Stroke::new(2.0, palette.accent),
+        );
+    }
+    if response.clicked() {
+        interaction.clicked_header = Some(column_index);
+    }
+    response.context_menu(|ui| {
+        ui.set_min_width(210.0);
+        let pin_label = if is_pinned { "Unpin column" } else { "Pin column" };
+        if ui
+            .add(
+                egui::Button::new(icon_text(
+                    icon::PUSH_PIN,
+                    if is_pinned { palette.warning } else { palette.accent },
+                    pin_label,
+                    palette.text_primary,
+                    13.0,
+                ))
+                .frame(false),
+            )
+            .clicked()
+        {
+            interaction.toggle_pin_column = Some(column_index);
+            ui.close_menu();
+        }
+        if !view.pinned_columns.is_empty()
+            && ui
+                .add(
+                    egui::Button::new(icon_text(
+                        icon::X,
+                        palette.text_muted,
+                        "Unpin all columns",
+                        palette.text_primary,
+                        13.0,
+                    ))
+                    .frame(false),
+                )
+                .clicked()
+        {
+            interaction.unpin_all_columns = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        if view.is_sortable {
+            if ui
+                .add(
+                    egui::Button::new(icon_text(
+                        icon::SORT_DESCENDING,
+                        palette.accent,
+                        "Sort Descending",
+                        palette.text_primary,
+                        13.0,
+                    ))
+                    .frame(false),
+                )
+                .clicked()
+            {
+                interaction.header_sort_override = Some((column_index, Some(SortDirection::Desc)));
+                ui.close_menu();
+            }
+            if ui
+                .add(
+                    egui::Button::new(icon_text(
+                        icon::SORT_ASCENDING,
+                        palette.accent,
+                        "Sort Ascending",
+                        palette.text_primary,
+                        13.0,
+                    ))
+                    .frame(false),
+                )
+                .clicked()
+            {
+                interaction.header_sort_override = Some((column_index, Some(SortDirection::Asc)));
+                ui.close_menu();
+            }
+            if active_sort_dir.is_some()
+                && ui
+                    .add(
+                        egui::Button::new(icon_text(
+                            icon::X,
+                            palette.text_muted,
+                            "Clear Sort",
+                            palette.text_primary,
+                            13.0,
+                        ))
+                        .frame(false),
+                    )
+                    .clicked()
+            {
+                interaction.header_sort_override = Some((column_index, None));
+                ui.close_menu();
+            }
+            ui.separator();
+        }
+        if ui
+            .add(
+                egui::Button::new(icon_text(
+                    icon::COLUMNS,
+                    palette.text_muted,
+                    "Auto-fit all columns",
+                    palette.text_primary,
+                    13.0,
+                ))
+                .frame(false),
+            )
+            .clicked()
+        {
+            interaction.autofit_all_columns = true;
+            ui.close_menu();
+        }
+        if ui
+            .add(
+                egui::Button::new(icon_text(
+                    icon::ARROW_COUNTER_CLOCKWISE,
+                    palette.text_muted,
+                    "Reset column widths",
+                    palette.text_primary,
+                    13.0,
+                ))
+                .frame(false),
+            )
+            .clicked()
+        {
+            interaction.reset_column_widths = true;
+            ui.close_menu();
+        }
+    });
+    let pin_note = if is_pinned { " · Pinned" } else { "" };
+    let hover_tip = if view.is_sortable {
+        match active_sort_dir {
+            None => format!("{}{pin_note} · Click to sort descending · Drag right edge to resize", column.type_name),
+            Some(SortDirection::Desc) => {
+                format!(
+                    "{}{pin_note} · Sorted DESC — click for ascending · Drag right edge to resize",
+                    column.type_name
+                )
+            }
+            Some(SortDirection::Asc) => {
+                format!(
+                    "{}{pin_note} · Sorted ASC — click to reset order · Drag right edge to resize",
+                    column.type_name
+                )
+            }
+        }
+    } else {
+        format!("{}{pin_note} · Drag right edge to resize", column.type_name)
+    };
+    response.on_hover_text(hover_tip);
+    resizing_x
 }
 
 fn paint_body_row(
@@ -472,6 +655,8 @@ fn paint_body_row(
 ) -> Option<TableAction> {
     let palette = view.palette;
     let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total_width, ROW_HEIGHT), Sense::hover());
+    let base_clip = ui.clip_rect();
+    let layout = compute_row_column_layout(row_rect, base_clip, view.column_widths, view.pinned_columns);
     let is_row_selected = view.row_selection.contains(row);
     let is_row_hovered = ui.rect_contains_pointer(row_rect);
     let row_highlight = if is_row_selected {
@@ -479,97 +664,205 @@ fn paint_body_row(
     } else {
         is_row_hovered.then_some(palette.bg_hover)
     };
-    if let Some(highlight) = row_highlight {
-        ui.painter().rect_filled(row_rect, 0.0, highlight);
-    }
 
     let mut action = None;
-    let number_rect = Rect::from_min_size(row_rect.min, egui::vec2(ROW_NUMBER_WIDTH, ROW_HEIGHT));
-    let number_response = ui.interact(number_rect, ui.id().with(("row_number", row)), Sense::click());
-    if number_response.clicked() {
-        let mode = RowSelectMode::from_modifiers(ui.input(|input| input.modifiers));
-        action = Some(TableAction::SelectRow { row, mode });
-    }
-    number_response.context_menu(|ui| {
-        if let Some(menu_action) = render_cell_context_menu(ui, view, row, 0) {
-            action = Some(menu_action);
-        }
-    });
-    ui.painter().text(
-        egui::pos2(row_rect.left() + ROW_NUMBER_WIDTH - CELL_PADDING_X, row_rect.center().y),
-        Align2::RIGHT_CENTER,
-        row_badge(view, row),
-        FontId::monospace(11.0),
-        if is_row_selected {
-            palette.accent
-        } else {
-            palette.text_muted
-        },
-    );
 
-    for (column_index, cell_rect) in visible_columns(ui, row_rect, view) {
-        let is_editing_here = inline_editor
-            .as_deref()
-            .is_some_and(|editor| editor.row == row && editor.column == column_index);
-        if is_editing_here {
-            if let Some(editor) = inline_editor.as_deref_mut() {
-                if let Some(edit_action) = render_inline_cell_editor(ui, view, cell_rect, editor) {
-                    action = Some(edit_action);
+    let unpinned_clip = base_clip.intersect(Rect::from_min_max(
+        egui::pos2(layout.frozen_right_x, row_rect.top()),
+        egui::pos2(base_clip.right(), row_rect.bottom()),
+    ));
+    if unpinned_clip.width() > 0.5 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+            ui.set_clip_rect(unpinned_clip);
+            if let Some(highlight) = row_highlight {
+                ui.painter().rect_filled(unpinned_clip, 0.0, highlight);
+            }
+            for &(column_index, cell_rect) in &layout.unpinned {
+                if let Some(cell_action) = paint_body_cell(
+                    ui,
+                    view,
+                    row,
+                    column_index,
+                    cell_rect,
+                    unpinned_clip,
+                    row_highlight.is_some(),
+                    outbound_fk_by_col,
+                    inline_editor.as_deref_mut(),
+                ) {
+                    action = Some(cell_action);
                 }
             }
-            continue;
-        }
-        let has_col_fk = outbound_fk_by_col.get(column_index).copied().unwrap_or(false);
-        render_data_cell_with_fk(
-            ui,
-            view,
-            row,
-            column_index,
-            cell_rect,
-            row_highlight.is_some(),
-            has_col_fk,
-        );
-        let response = ui.interact(cell_rect, ui.id().with(("cell", row, column_index)), Sense::click());
-        if let Some(cell_action) = cell_response_action(ui, view, &response, row, column_index) {
-            action = Some(cell_action);
-        }
-        if let Some(tooltip) = modified_cell_tooltip(view, row, column_index) {
-            response.clone().on_hover_text(tooltip);
-        } else if has_col_fk && row < view.page.row_count && view.page.cell_str(row, column_index).is_some() {
-            if let Some(fk) = view.outbound_fk_for_column(column_index) {
-                response
-                    .clone()
-                    .on_hover_text(format!("FK → {}.{} · Cmd+Click to open", fk.ref_table, fk.ref_column));
-            }
-        } else if row < view.page.row_count {
-            if let Some(raw) = view.page.cell_str(row, column_index) {
-                if needs_hover_preview(raw) {
-                    response.clone().on_hover_ui(|ui| {
-                        ui.set_max_width(480.0);
-                        let preview = format_cell_hover_preview(raw);
-                        ui.label(
-                            RichText::new(preview)
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.text_primary),
-                        );
-                    });
-                }
-            }
-        }
-        response.context_menu(|ui| {
-            if let Some(menu_action) = render_cell_context_menu(ui, view, row, column_index) {
-                action = Some(menu_action);
+            let stroke = Stroke::new(1.0, palette.divider);
+            for &(_, cell_rect) in &layout.unpinned {
+                ui.painter().vline(cell_rect.right() - 0.5, row_rect.y_range(), stroke);
             }
         });
     }
 
-    paint_grid_lines(ui, view, row_rect);
+    let frozen_rect = Rect::from_min_max(
+        egui::pos2(layout.frozen_origin_x, row_rect.top()),
+        egui::pos2(layout.frozen_right_x, row_rect.bottom()),
+    );
+    let frozen_clip = base_clip.intersect(frozen_rect);
+    if frozen_clip.width() > 0.5 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(frozen_rect), |ui| {
+            ui.set_clip_rect(frozen_clip);
+            ui.painter().rect_filled(frozen_rect, 0.0, palette.bg_card);
+            if let Some(highlight) = row_highlight {
+                ui.painter().rect_filled(frozen_rect, 0.0, highlight);
+            }
+
+            let number_rect = Rect::from_min_size(
+                egui::pos2(layout.frozen_origin_x, row_rect.top()),
+                egui::vec2(ROW_NUMBER_WIDTH, ROW_HEIGHT),
+            );
+            let number_interact = number_rect.intersect(frozen_clip);
+            if number_interact.width() > 0.5 {
+                let number_response = ui.interact(number_interact, ui.id().with(("row_number", row)), Sense::click());
+                if number_response.clicked() {
+                    let mode = RowSelectMode::from_modifiers(ui.input(|input| input.modifiers));
+                    action = Some(TableAction::SelectRow { row, mode });
+                }
+                number_response.context_menu(|ui| {
+                    if let Some(menu_action) = render_cell_context_menu(ui, view, row, 0) {
+                        action = Some(menu_action);
+                    }
+                });
+            }
+            ui.painter().text(
+                egui::pos2(layout.frozen_origin_x + ROW_NUMBER_WIDTH - CELL_PADDING_X, row_rect.center().y),
+                Align2::RIGHT_CENTER,
+                row_badge(view, row),
+                FontId::monospace(11.0),
+                if is_row_selected {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                },
+            );
+
+            for &(column_index, cell_rect) in &layout.pinned {
+                if let Some(cell_action) = paint_body_cell(
+                    ui,
+                    view,
+                    row,
+                    column_index,
+                    cell_rect,
+                    frozen_clip,
+                    row_highlight.is_some(),
+                    outbound_fk_by_col,
+                    inline_editor.as_deref_mut(),
+                ) {
+                    action = Some(cell_action);
+                }
+            }
+
+            let stroke = Stroke::new(1.0, palette.divider);
+            ui.painter().vline(
+                layout.frozen_origin_x + ROW_NUMBER_WIDTH - 0.5,
+                row_rect.y_range(),
+                stroke,
+            );
+            for &(_, cell_rect) in &layout.pinned {
+                ui.painter().vline(cell_rect.right() - 0.5, row_rect.y_range(), stroke);
+            }
+        });
+    }
+
+    if !layout.pinned.is_empty() && layout.frozen_right_x <= base_clip.right() {
+        ui.painter().vline(
+            layout.frozen_right_x - 0.5,
+            row_rect.y_range(),
+            Stroke::new(1.5, palette.border),
+        );
+        if layout.offset_x > 1.0 {
+            let shadow_rect = Rect::from_min_max(
+                egui::pos2(layout.frozen_right_x, row_rect.top()),
+                egui::pos2((layout.frozen_right_x + 4.0).min(base_clip.right()), row_rect.bottom()),
+            );
+            ui.painter()
+                .rect_filled(shadow_rect, 0.0, egui::Color32::from_black_alpha(18));
+        }
+    }
     ui.painter().hline(
         row_rect.x_range(),
         row_rect.bottom() - 0.5,
         Stroke::new(1.0, palette.divider),
     );
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_body_cell(
+    ui: &mut Ui,
+    view: &ResultTableView,
+    row: usize,
+    column_index: usize,
+    cell_rect: Rect,
+    clip_bounds: Rect,
+    is_row_highlighted: bool,
+    outbound_fk_by_col: &[bool],
+    inline_editor: Option<&mut InlineCellEditor>,
+) -> Option<TableAction> {
+    let palette = view.palette;
+    let is_editing_here = inline_editor
+        .as_deref()
+        .is_some_and(|editor| editor.row == row && editor.column == column_index);
+    if is_editing_here {
+        if let Some(editor) = inline_editor {
+            return render_inline_cell_editor(ui, view, cell_rect, editor);
+        }
+        return None;
+    }
+
+    let has_col_fk = outbound_fk_by_col.get(column_index).copied().unwrap_or(false);
+    render_data_cell_with_fk(
+        ui,
+        view,
+        row,
+        column_index,
+        cell_rect,
+        is_row_highlighted,
+        has_col_fk,
+    );
+    let interact_rect = cell_rect.intersect(clip_bounds);
+    if interact_rect.width() <= 0.5 {
+        return None;
+    }
+    let mut action = None;
+    let response = ui.interact(interact_rect, ui.id().with(("cell", row, column_index)), Sense::click());
+    if let Some(cell_action) = cell_response_action(ui, view, &response, row, column_index) {
+        action = Some(cell_action);
+    }
+    if let Some(tooltip) = modified_cell_tooltip(view, row, column_index) {
+        response.clone().on_hover_text(tooltip);
+    } else if has_col_fk && row < view.page.row_count && view.page.cell_str(row, column_index).is_some() {
+        if let Some(fk) = view.outbound_fk_for_column(column_index) {
+            response
+                .clone()
+                .on_hover_text(format!("FK → {}.{} · Cmd+Click to open", fk.ref_table, fk.ref_column));
+        }
+    } else if row < view.page.row_count {
+        if let Some(raw) = view.page.cell_str(row, column_index) {
+            if needs_hover_preview(raw) {
+                response.clone().on_hover_ui(|ui| {
+                    ui.set_max_width(480.0);
+                    let preview = format_cell_hover_preview(raw);
+                    ui.label(
+                        RichText::new(preview)
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.text_primary),
+                    );
+                });
+            }
+        }
+    }
+    response.context_menu(|ui| {
+        if let Some(menu_action) = render_cell_context_menu(ui, view, row, column_index) {
+            action = Some(menu_action);
+        }
+    });
     action
 }
 
@@ -719,11 +1012,28 @@ fn cell_response_action(
     None
 }
 
-fn paint_grid_lines(ui: &Ui, view: &ResultTableView, row_rect: Rect) {
-    let stroke = Stroke::new(1.0, view.palette.divider);
-    ui.painter()
-        .vline(row_rect.left() + ROW_NUMBER_WIDTH - 0.5, row_rect.y_range(), stroke);
-    for (_, cell_rect) in visible_columns(ui, row_rect, view) {
-        ui.painter().vline(cell_rect.right() - 0.5, row_rect.y_range(), stroke);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_row_column_layout_keeps_pinned_columns_fixed_during_horizontal_scroll() {
+        let row_rect = Rect::from_min_size(egui::pos2(-120.0, 0.0), egui::vec2(656.0, 30.0));
+        let clip = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 30.0));
+        let widths = [100.0, 120.0, 180.0, 200.0];
+        let pinned = [2];
+        let layout = compute_row_column_layout(row_rect, clip, &widths, &pinned);
+
+        assert_eq!(layout.offset_x, 120.0);
+        assert_eq!(layout.frozen_origin_x, 0.0);
+        assert_eq!(layout.pinned.len(), 1);
+        assert_eq!(layout.pinned[0].0, 2);
+        assert_eq!(layout.pinned[0].1.left(), ROW_NUMBER_WIDTH);
+        assert_eq!(layout.pinned[0].1.width(), 180.0);
+        assert_eq!(layout.frozen_right_x, ROW_NUMBER_WIDTH + 180.0);
+        // Column 0 (left=-120 + 56 + 180 = 116, right=216) is clipped at frozen_right_x=236 so excluded;
+        // Column 1 (left=216, right=336) and Column 3 (left=336, right=536) are visible in unpinned zone!
+        let unpinned_indices: Vec<usize> = layout.unpinned.iter().map(|(idx, _)| *idx).collect();
+        assert_eq!(unpinned_indices, vec![1, 3]);
     }
 }

@@ -13,7 +13,7 @@ use cottondata_driver::{
     ServerHealthMetrics, SshTunnel, TableDetail,
 };
 use cottondata_grid::ColumnMeta;
-use cottondata_sql::{analyze_statement, WriteClass};
+use cottondata_sql::{analyze_statement, find_read_only_violation, WriteClass};
 use std::time::Instant;
 use tokio::runtime::Runtime;
 use tokio_postgres::Client;
@@ -43,12 +43,15 @@ impl PostgresSession {
     }
 
     fn ensure_writable(&self, sql: &str) -> Result<(), DbError> {
-        if self.read_only && !analyze_statement(sql).allowed_in_read_only() {
-            return Err(DbError::message(
-                "Blocked by server Read-Only protection. Disable Read-Only on this server slot to execute writes.",
-            ));
+        if !self.read_only {
+            return Ok(());
         }
-        Ok(())
+        match find_read_only_violation(sql) {
+            Some(reason) => Err(DbError::message(format!(
+                "Blocked by server Read-Only protection: {reason}. Disable Read-Only on this server slot to execute writes."
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn begin_implicit_transaction_if_needed(&mut self, sql: &str) -> Result<(), DbError> {

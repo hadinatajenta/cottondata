@@ -151,6 +151,27 @@ pub fn primary_button(ui: &mut Ui, palette: Palette, glyph: &str, label: &str, i
     ui.add_enabled(is_enabled, button)
 }
 
+pub fn danger_button(ui: &mut Ui, palette: Palette, glyph: &str, label: &str, is_enabled: bool) -> Response {
+    let fg = if is_enabled {
+        palette.on_accent
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let bg = if is_enabled {
+        palette.danger
+    } else {
+        palette.danger.gamma_multiply(0.35)
+    };
+    let text = icon_text(glyph, fg, label, fg, 13.0);
+    let button = egui::Button::new(text)
+        .fill(bg)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+        .min_size(egui::vec2(0.0, 28.0))
+        .wrap_mode(egui::TextWrapMode::Extend);
+    ui.add_enabled(is_enabled, button)
+}
+
 pub fn secondary_button(ui: &mut Ui, palette: Palette, glyph: &str, label: &str, is_enabled: bool) -> Response {
     let text = icon_text(glyph, palette.text_muted, label, palette.text_primary, 13.0);
     let button = egui::Button::new(text)

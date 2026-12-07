@@ -9,6 +9,7 @@ const TAB_CLOSE_SIZE: f32 = 16.0;
 pub struct DocumentTabResponse {
     pub is_clicked: bool,
     pub is_close_clicked: bool,
+    pub response: Response,
 }
 
 pub fn document_tab(
@@ -107,6 +108,7 @@ pub fn document_tab(
     DocumentTabResponse {
         is_clicked: tab_response.clicked() && !is_close_clicked,
         is_close_clicked,
+        response: tab_response,
     }
 }
 

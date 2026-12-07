@@ -1,6 +1,7 @@
 mod catalog;
 mod endpoint;
 mod error;
+mod tls;
 mod tunnel;
 
 pub use catalog::{
@@ -9,6 +10,7 @@ pub use catalog::{
 };
 pub use endpoint::{resolve_tcp_target, TcpTarget};
 pub use error::DbError;
+pub use tls::install_tls_crypto_provider;
 pub use tunnel::SshTunnel;
 
 use cottondata_core::{ServerRuntimeInfo, SqlDialect};

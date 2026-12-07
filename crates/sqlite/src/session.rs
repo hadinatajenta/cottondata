@@ -9,7 +9,7 @@ use cottondata_driver::{
     ServerHealthMetrics, TableDetail,
 };
 use cottondata_grid::{ColumnMeta, ColumnarPage};
-use cottondata_sql::{analyze_statement, WriteClass};
+use cottondata_sql::{analyze_statement, find_read_only_violation, WriteClass};
 use rusqlite::{Connection, OpenFlags};
 use std::time::{Duration, Instant};
 
@@ -83,12 +83,15 @@ impl SqliteSession {
     }
 
     fn ensure_writable(&self, sql: &str) -> Result<(), DbError> {
-        if self.read_only && !analyze_statement(sql).allowed_in_read_only() {
-            return Err(DbError::message(
-                "Blocked by Read-Only protection. Disable Read-Only on this connection to execute writes.",
-            ));
+        if !self.read_only {
+            return Ok(());
         }
-        Ok(())
+        match find_read_only_violation(sql) {
+            Some(reason) => Err(DbError::message(format!(
+                "Blocked by Read-Only protection: {reason}. Disable Read-Only on this connection to execute writes."
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn sync_transaction_state(&mut self) {

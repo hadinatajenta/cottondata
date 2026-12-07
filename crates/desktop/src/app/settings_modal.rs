@@ -39,6 +39,8 @@ impl CottonDataApp {
         let mut open_update_dialog = false;
         let mut auto_check_updates = self.sessions_store.auto_check_updates;
         let mut auto_check_changed = false;
+        let mut confirm_unsafe_dml = self.sessions_store.confirm_unsafe_dml;
+        let mut confirm_unsafe_dml_changed = false;
         let update_status_snapshot: UpdateStatus = self.update_modal.status.clone();
         let minimum_servers = self.registry.count().max(1);
         let current_theme = self.theme;
@@ -146,6 +148,28 @@ impl CottonDataApp {
                 });
 
                 ui.add_space(12.0);
+                section_heading(ui, palette, "Query Safety");
+                ui.add_space(6.0);
+                inset_frame(palette).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if ui
+                        .checkbox(
+                            &mut confirm_unsafe_dml,
+                            "Confirm UPDATE / DELETE queries without a WHERE condition",
+                        )
+                        .changed()
+                    {
+                        confirm_unsafe_dml_changed = true;
+                    }
+                    ui.add_space(4.0);
+                    caption(
+                        ui,
+                        palette,
+                        "Shows a confirmation dialog before running UPDATE or DELETE statements that lack a WHERE clause (always enforced on Production servers).",
+                    );
+                });
+
+                ui.add_space(12.0);
                 section_heading(ui, palette, "Workspace Auto-Save");
                 ui.add_space(6.0);
                 inset_frame(palette).show(ui, |ui| {
@@ -178,6 +202,10 @@ impl CottonDataApp {
 
         if auto_check_changed {
             self.sessions_store.auto_check_updates = auto_check_updates;
+            self.mark_session_dirty();
+        }
+        if confirm_unsafe_dml_changed {
+            self.sessions_store.confirm_unsafe_dml = confirm_unsafe_dml;
             self.mark_session_dirty();
         }
 

@@ -7,18 +7,26 @@ WORKSPACE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT_DIR/Cargo.toml" 
 VERSION="${VERSION:-$WORKSPACE_VERSION}"
 ARCH_LABEL="${ARCH_LABEL:-x64}"
 DEB_ARCH="${DEB_ARCH:-amd64}"
+TARGET="${TARGET:-}"
+CARGO_SUBCMD="${CARGO_SUBCMD:-build}"
 
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_DIR="$DIST_DIR/cottondata-linux-${ARCH_LABEL}"
 
 cd "$ROOT_DIR"
-cargo build --release -p cottondata-desktop -p cottondata-cli
+if [[ -n "$TARGET" ]]; then
+  cargo "$CARGO_SUBCMD" --release --target "$TARGET" -p cottondata-desktop -p cottondata-cli
+  BIN_DIR="$ROOT_DIR/target/$TARGET/release"
+else
+  cargo "$CARGO_SUBCMD" --release -p cottondata-desktop -p cottondata-cli
+  BIN_DIR="$ROOT_DIR/target/release"
+fi
 
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/share/applications" "$STAGE_DIR/share/icons/hicolor/256x256/apps" "$STAGE_DIR/share/icons/hicolor/512x512/apps"
 
-cp "$ROOT_DIR/target/release/CottonData" "$STAGE_DIR/CottonData"
-cp "$ROOT_DIR/target/release/cottondata-cli" "$STAGE_DIR/cottondata-cli"
+cp "$BIN_DIR/CottonData" "$STAGE_DIR/CottonData"
+cp "$BIN_DIR/cottondata-cli" "$STAGE_DIR/cottondata-cli"
 chmod +x "$STAGE_DIR/CottonData" "$STAGE_DIR/cottondata-cli"
 cp "$ROOT_DIR/assets/cottondata.desktop" "$STAGE_DIR/share/applications/cottondata.desktop"
 cp "$ROOT_DIR/assets/AppIcon-256.png" "$STAGE_DIR/share/icons/hicolor/256x256/apps/cottondata.png"

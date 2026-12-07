@@ -1,13 +1,14 @@
 use super::server_form::{ConnectionTestState, ServerFormTab, ServerModalState, ENV_COLOR_SWATCHES};
-use super::CottonDataApp;
+use super::{CottonDataApp, ImpactCountStatus};
 use crate::theme::{highlight_mysql_editor_layout, Palette};
 use crate::ui_kit::{
-    banner, busy_indicator, caption, env_pill_button, field_label, icon, inset_frame, modal_shell, option_card,
-    password_input, pill, primary_button, secondary_button, section_heading, segmented_tabs, styled_text_input,
-    toggle_card, ModalConfig,
+    banner, busy_indicator, caption, danger_button, env_pill_button, field_label, icon, inset_frame,
+    modal_shell, option_card, password_input, pill, primary_button, secondary_button,
+    section_heading, segmented_tabs, styled_text_input, toggle_card, ModalConfig,
 };
 use crate::worker::SlotCmd;
 use cottondata_core::{DatabaseEngine, EnvironmentTag, TlsMode, MAX_ENVIRONMENT_LABEL_CHARS};
+use cottondata_sql::UnsafeDmlKind;
 use eframe::egui::{self, Color32, RichText};
 
 impl CottonDataApp {
@@ -21,6 +22,7 @@ impl CottonDataApp {
         self.render_er_diagram_modal(ctx, p);
         self.render_row_diff_modal(ctx, p);
         self.render_unsaved_guard_modal(ctx, p);
+        self.render_unsafe_dml_guard_modal(ctx, p);
         self.render_sql_preview_modal(ctx, p);
         self.render_server_modal(ctx, p);
     }
@@ -104,6 +106,229 @@ impl CottonDataApp {
                 self.unsaved_guard_modal = None;
             }
             _ => {}
+        }
+    }
+
+    fn render_unsafe_dml_guard_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(state) = self.unsafe_dml_guard_modal.take() else {
+            return;
+        };
+        let server_info = self.registry.get(state.slot).map(|s| {
+            let display_num = self
+                .registry
+                .display_number_of(state.slot)
+                .unwrap_or_else(|| state.slot.display_number());
+            (
+                format!("#{display_num} {}", s.profile.name),
+                s.profile.env_display_label().to_string(),
+                s.profile.is_production(),
+            )
+        });
+        let is_prod = server_info.as_ref().is_some_and(|(_, _, prod)| *prod);
+
+        let has_update = state
+            .flagged
+            .iter()
+            .any(|f| f.kind == UnsafeDmlKind::UpdateWithoutWhere);
+        let has_delete = state
+            .flagged
+            .iter()
+            .any(|f| f.kind == UnsafeDmlKind::DeleteWithoutWhere);
+        let title = match (has_update, has_delete) {
+            (true, true) => "Proceed with UPDATE / DELETE Without WHERE?",
+            (true, false) => "Proceed with UPDATE Without WHERE?",
+            (false, true) => "Proceed with DELETE Without WHERE?",
+            (false, false) => "Proceed with Unsafe Query?",
+        };
+        let subtitle = match &server_info {
+            Some((name, env_label, _)) => {
+                format!("{} unsafe statement(s) · {name} [{env_label}]", state.flagged.len())
+            }
+            None => format!("{} unsafe statement(s)", state.flagged.len()),
+        };
+
+        let preview_sql = if state.statements.len() == 1 {
+            state.flagged[0].sql.clone()
+        } else {
+            state
+                .flagged
+                .iter()
+                .map(|f| format!("-- Statement #{}\n{};", f.stmt_index, f.sql))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+
+        let is_checking_any = state
+            .flagged
+            .iter()
+            .any(|f| matches!(f.impact, ImpactCountStatus::Checking { .. }));
+
+        let impact_banner_msg = if state.flagged.len() == 1 {
+            let item = &state.flagged[0];
+            let verb = match item.kind {
+                UnsafeDmlKind::UpdateWithoutWhere => "UPDATE",
+                UnsafeDmlKind::DeleteWithoutWhere => "DELETE",
+            };
+            let table_label = item
+                .table
+                .as_deref()
+                .map(|t| format!("`{t}`"))
+                .unwrap_or_else(|| "the target table".into());
+            let prod_prefix = if is_prod { "PRODUCTION SERVER · " } else { "" };
+            match item.impact {
+                ImpactCountStatus::Exact(n) => format!(
+                    "{prod_prefix}This {verb} has no WHERE condition and will impact {} row(s) in {table_label}.",
+                    format_u64_commas(n)
+                ),
+                ImpactCountStatus::Estimate(n) => format!(
+                    "{prod_prefix}This {verb} has no WHERE condition and will impact ~{} row(s) in {table_label}.",
+                    format_u64_commas(n)
+                ),
+                ImpactCountStatus::Checking { estimate: Some(n) } => format!(
+                    "{prod_prefix}Checking exact row count… (~{} row(s) estimated to be impacted in {table_label}).",
+                    format_u64_commas(n)
+                ),
+                ImpactCountStatus::Checking { estimate: None } => format!(
+                    "{prod_prefix}Counting rows in {table_label} that will be impacted by this {verb}…"
+                ),
+                ImpactCountStatus::Unavailable => format!(
+                    "{prod_prefix}This {verb} has no WHERE condition and will impact EVERY row in {table_label}."
+                ),
+            }
+        } else {
+            let mut exact_sum: u64 = 0;
+            let mut all_exact = true;
+            for item in &state.flagged {
+                match item.impact {
+                    ImpactCountStatus::Exact(n) => exact_sum = exact_sum.saturating_add(n),
+                    _ => {
+                        all_exact = false;
+                        break;
+                    }
+                }
+            }
+            let prod_prefix = if is_prod { "PRODUCTION SERVER · " } else { "" };
+            if all_exact {
+                format!(
+                    "{prod_prefix}{} statements have no WHERE condition and will impact {} total row(s).",
+                    state.flagged.len(),
+                    format_u64_commas(exact_sum)
+                )
+            } else {
+                format!(
+                    "{prod_prefix}{} statements have no WHERE condition and will impact every row in their target tables.",
+                    state.flagged.len()
+                )
+            }
+        };
+
+        let mut proceed_now = false;
+        let mut cancel_now = false;
+        let mut edit_in_editor = false;
+
+        let outcome = modal_shell(
+            ctx,
+            p,
+            ModalConfig {
+                id: "unsafe_dml_guard_modal",
+                icon_glyph: icon::WARNING,
+                icon_color: p.danger,
+                title,
+                subtitle: Some(&subtitle),
+                accent_bar: Some(p.danger),
+                width: 600.0,
+                max_height: None,
+                dismiss_on_backdrop: false,
+            },
+            |ui| {
+                banner(ui, p, p.danger, icon::WARNING, &impact_banner_msg, false);
+                if is_checking_any {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        busy_indicator(ui, p, "Checking impacted row count…");
+                    });
+                }
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    for flagged in &state.flagged {
+                        let (verb, tone) = match flagged.kind {
+                            UnsafeDmlKind::UpdateWithoutWhere => ("UPDATE", p.warning),
+                            UnsafeDmlKind::DeleteWithoutWhere => ("DELETE", p.danger),
+                        };
+                        let impact_suffix = match flagged.impact {
+                            ImpactCountStatus::Exact(n) => format!(" · {} rows", format_u64_commas(n)),
+                            ImpactCountStatus::Estimate(n) => format!(" · ~{} rows", format_u64_commas(n)),
+                            ImpactCountStatus::Checking { estimate: Some(n) } => {
+                                format!(" · ~{} rows…", format_u64_commas(n))
+                            }
+                            ImpactCountStatus::Checking { estimate: None } => " · counting…".into(),
+                            ImpactCountStatus::Unavailable => " · all rows".into(),
+                        };
+                        let label = match &flagged.table {
+                            Some(t) => format!("{verb} {t}{impact_suffix}"),
+                            None => format!("{verb}{impact_suffix}"),
+                        };
+                        pill(ui, &label, tone);
+                    }
+                });
+                ui.add_space(8.0);
+
+                let palette_copy = p;
+                let mut layouter = move |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+                    highlight_mysql_editor_layout(ui, string, palette_copy)
+                };
+                let mut preview_buf = preview_sql.clone();
+                inset_frame(p).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("unsafe_dml_preview_scroll")
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut preview_buf)
+                                    .code_editor()
+                                    .frame(false)
+                                    .layouter(&mut layouter)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(7),
+                            );
+                        });
+                });
+            },
+            |ui| {
+                if secondary_button(ui, p, icon::PENCIL_SIMPLE, "Add WHERE in Editor", true)
+                    .on_hover_text("Cancel execution and insert a WHERE clause in the SQL editor")
+                    .clicked()
+                {
+                    edit_in_editor = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if danger_button(ui, p, icon::PLAY, "Proceed", true)
+                        .on_hover_text("Proceed and execute this query without a WHERE condition")
+                        .clicked()
+                    {
+                        proceed_now = true;
+                    }
+                    if secondary_button(ui, p, icon::X, "Cancel", true).clicked() {
+                        cancel_now = true;
+                    }
+                });
+            },
+        );
+
+        if proceed_now {
+            self.dispatch_statements_confirmed(state.slot, state.tab_id, state.statements, state.max_rows);
+        } else if edit_in_editor {
+            let stmt_idx = state.flagged.first().map(|f| f.stmt_index.saturating_sub(1));
+            let span = self
+                .tabs
+                .iter()
+                .find(|t| t.id == state.tab_id)
+                .and_then(|t| stmt_idx.and_then(|i| t.last_executed_stmt_spans.get(i).copied()));
+            let now_secs = ctx.input(|i| i.time);
+            self.focus_and_insert_where_in_tab(ctx, state.tab_id, span, now_secs);
+        } else if !cancel_now && !outcome.closed {
+            self.unsafe_dml_guard_modal = Some(state);
         }
     }
 
@@ -926,4 +1151,29 @@ fn render_ssh_tab(ui: &mut egui::Ui, p: Palette, state: &mut ServerModalState) {
             }
         }
     });
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_u64_commas;
+
+    #[test]
+    fn formats_u64_with_thousands_commas() {
+        assert_eq!(format_u64_commas(0), "0");
+        assert_eq!(format_u64_commas(42), "42");
+        assert_eq!(format_u64_commas(1_234), "1,234");
+        assert_eq!(format_u64_commas(12_345_678), "12,345,678");
+    }
 }

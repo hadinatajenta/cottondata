@@ -2,6 +2,25 @@
 
 All notable changes to CottonData are documented in this file.
 
+## [0.14.0] — 2026-12-08
+
+### Added
+- **UPDATE / DELETE Without `WHERE` Safety Guard**:
+  - Real-time SQL linter and safety analyzer flagging `UPDATE` and `DELETE` statements lacking a top-level `WHERE` clause (including CTE `WITH ...` queries, subquery `WHERE` false-negatives, and empty `WHERE` clauses).
+  - Non-jumping **Safety guard** banner positioned directly below the SQL editor with a 1-click **`Add WHERE`** quick-fix button (and `Add WHERE in Editor` action).
+  - Pre-execution confirmation modal with asynchronous impacted row count (`SELECT COUNT(*) FROM <table>`) and a direct **`Proceed`** action when the user intentionally wants to run without `WHERE`.
+  - Configurable in **Settings → Query Safety** (`confirm_unsafe_dml`, enabled by default and always enforced on Production connections); `cottondata-cli query` also blocks unqualified `UPDATE`/`DELETE` unless `--allow-unsafe-write` is passed.
+- **Searchable Database / Schema Picker**: top-bar database selector now opens a searchable dropdown with auto-focused filter input (`Search database…`), prefix-first matching, and keyboard navigation (`Enter` / `Esc`).
+- **Tab Right-Click Context Menu & Inline Rename**: right-clicking any document/console tab exposes **Rename tab** (also triggered on double-click with inline editing), **Duplicate console** / **Open SQL in new console**, **New console**, **Close tab**, **Close other tabs**, and **Close tabs to the right**.
+- **Sticky Pin Column (`Pin column`)**: right-click any column header or data cell in query results or table views to **Pin column** / **Unpin column** (or **Unpin all columns**); pinned columns stay frozen on the left during horizontal scrolling.
+- **Linux Prebuilt Archives**: prebuilt `CottonData-linux-x64.tar.gz` and `CottonData-linux-arm64.tar.gz` release packages (`eframe` `wayland`/`x11` and `rfd` `xdg-portal` + `tokio`).
+
+### Changed
+- **CLI `query` is read-only by default**: writes need the new `--allow-write` flag, so scripts and AI agents cannot change data by accident. A server slot marked Read-Only stays read-only even with the flag.
+
+### Fixed
+- **Read-Only Guard bypasses**: the guard now checks every statement of a multi-statement script (`SELECT 1; DROP TABLE t` was allowed), rejects MySQL executable comments (`/*! DROP TABLE t */`), backslash-escaped quotes and SQL Server bracket identifiers that hide a write, `SELECT ... INTO`, `INTO OUTFILE`, `MERGE`, `EXPLAIN ANALYZE` of writes, `FLUSH`, and `SET GLOBAL`/`PERSIST`/`TRANSACTION`/`PASSWORD`. Applies to MySQL, SQL Server, PostgreSQL, and SQLite.
+
 ## [0.13.0] — 2026-11-30
 
 ### Added

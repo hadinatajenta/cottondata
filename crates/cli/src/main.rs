@@ -2,12 +2,13 @@ use cottondata_core::{
     ConnectionEndpoint, DatabaseEngine, EnvironmentTag, ServerProfile, TlsMode,
     DEFAULT_GRID_BUDGET_BYTES, MAX_SOCKETS_PER_SERVER,
 };
-use cottondata_driver::{DatabaseSession, QueryOutcome};
+use cottondata_driver::{install_tls_crypto_provider, DatabaseSession, QueryOutcome};
 use cottondata_grid::{export_csv, export_json_array, export_json_lines, export_sql_inserts};
 use cottondata_introspect::export::{schema_snapshot, schema_table_names};
 use cottondata_introspect::SchemaCatalog;
 use cottondata_mssql::MssqlSession;
 use cottondata_mysql::MySqlSession;
+use cottondata_sql::{analyze_statement, split_statements, UnsafeDmlKind};
 use cottondata_storage::AppStorage;
 use mimalloc::MiMalloc;
 use std::env;
@@ -26,6 +27,7 @@ fn main() {
         return;
     }
 
+    install_tls_crypto_provider();
     if let Err(err) = run(&args) {
         eprintln!("error: {err}");
         process::exit(1);
@@ -283,15 +285,23 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "query" => {
             if args.len() < 3 {
-                return Err("Usage: cottondata-cli query <server> <sql> [--limit N] [--format csv|jsonl|json|sql]".into());
+                return Err("Usage: cottondata-cli query <server> <sql> [--limit N] [--format csv|jsonl|json|sql] [--allow-write] [--allow-unsafe-write]".into());
             }
             let target = &args[1];
             let sql = &args[2];
             let mut limit = 500u32;
             let mut format = "csv".to_string();
+            let mut is_write_allowed = false;
+            let mut allow_unsafe_write = false;
             let mut i = 3;
             while i < args.len() {
-                if args[i] == "--limit" && i + 1 < args.len() {
+                if args[i] == "--allow-write" {
+                    is_write_allowed = true;
+                    i += 1;
+                } else if args[i] == "--allow-unsafe-write" {
+                    allow_unsafe_write = true;
+                    i += 1;
+                } else if args[i] == "--limit" && i + 1 < args.len() {
                     limit = args[i + 1].parse().unwrap_or(500);
                     i += 2;
                 } else if args[i] == "--format" && i + 1 < args.len() {
@@ -302,7 +312,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             }
             let slot_id = find_slot(&registry, target)?;
-            let profile = registry.get(slot_id).unwrap().profile.clone();
+            let mut profile = registry.get(slot_id).unwrap().profile.clone();
+            profile.read_only = profile.read_only || !is_write_allowed;
+            if !profile.read_only {
+                check_cli_unsafe_dml(sql, allow_unsafe_write)?;
+            }
             let password = resolve_password(&mut storage, &profile.id);
             let mut session = connect_session(&profile, password.as_deref())?;
             let outcome = session
@@ -446,10 +460,36 @@ fn print_usage() {
            cottondata-cli test <server>\n  \
            cottondata-cli schemas <server>\n  \
            cottondata-cli schema <server> [--database <name>] [--detail] [--format json|text] [--out <path>]\n  \
-           cottondata-cli query <server> <sql> [--limit 500] [--format csv|jsonl|json|sql]\n\n\
-         Tip: Pass password via macOS Keychain (saved in GUI) or COTTONDATA_PASSWORD env var.",
+           cottondata-cli query <server> <sql> [--limit 500] [--format csv|jsonl|json|sql] [--allow-write] [--allow-unsafe-write]\n\n\
+         Tip: Pass password via macOS Keychain (saved in GUI) or COTTONDATA_PASSWORD env var.\n\
+         `query` is read-only unless --allow-write is given; a server slot marked Read-Only stays read-only.\n\
+         UPDATE/DELETE without a WHERE clause also requires --allow-unsafe-write.",
         cottondata_core::SERVER_SLOT_CAPACITY
     );
+}
+
+fn check_cli_unsafe_dml(sql: &str, allow_unsafe_write: bool) -> Result<(), String> {
+    if allow_unsafe_write {
+        return Ok(());
+    }
+    for stmt in split_statements(sql) {
+        let safety = analyze_statement(stmt.sql);
+        if let Some(kind) = safety.unsafe_dml {
+            let verb = match kind {
+                UnsafeDmlKind::UpdateWithoutWhere => "UPDATE",
+                UnsafeDmlKind::DeleteWithoutWhere => "DELETE",
+            };
+            let target = safety
+                .affected_table
+                .as_deref()
+                .map(|t| format!(" on `{t}`"))
+                .unwrap_or_default();
+            return Err(format!(
+                "Safety guard blocked {verb}{target} without a WHERE condition. Add a WHERE clause or pass --allow-unsafe-write."
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -459,7 +499,7 @@ fn _endpoint_check(e: &ConnectionEndpoint) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_engine, parse_host_port};
+    use super::{check_cli_unsafe_dml, parse_engine, parse_host_port};
     use cottondata_core::DatabaseEngine;
 
     #[test]
@@ -494,5 +534,14 @@ mod tests {
             (String::from("[::1]"), 1433)
         );
         assert!(parse_host_port("db.local:not-a-port", 1433).is_err());
+    }
+
+    #[test]
+    fn blocks_unqualified_update_and_delete_without_unsafe_flag() {
+        assert!(check_cli_unsafe_dml("UPDATE users SET active = 0", false).is_err());
+        assert!(check_cli_unsafe_dml("DELETE FROM users", false).is_err());
+        assert!(check_cli_unsafe_dml("UPDATE users SET active = 0 WHERE id = 1", false).is_ok());
+        assert!(check_cli_unsafe_dml("DELETE FROM users WHERE id = 1", false).is_ok());
+        assert!(check_cli_unsafe_dml("UPDATE users SET active = 0", true).is_ok());
     }
 }

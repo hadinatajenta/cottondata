@@ -88,6 +88,8 @@ pub struct SessionsStore {
     pub show_system_schemas: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub confirm_unsafe_dml: bool,
     pub sessions: Vec<WorkspaceSession>,
 }
 
@@ -99,6 +101,7 @@ impl Default for SessionsStore {
             dark_theme: false,
             show_system_schemas: false,
             auto_check_updates: true,
+            confirm_unsafe_dml: true,
             sessions: vec![WorkspaceSession::new(DEFAULT_SESSION_ID, "Default")],
         }
     }
@@ -248,6 +251,7 @@ mod tests {
     fn default_enables_auto_check_updates() {
         let store = SessionsStore::default();
         assert!(store.auto_check_updates);
+        assert!(store.confirm_unsafe_dml);
     }
 
     #[test]
@@ -274,6 +278,7 @@ mod tests {
         let store: SessionsStore =
             serde_json::from_str(legacy_json).expect("legacy sessions.json should deserialize cleanly");
         assert!(store.auto_check_updates);
+        assert!(store.confirm_unsafe_dml);
         assert!(store.dark_theme);
         assert_eq!(store.active_session_id, "default");
     }
@@ -282,10 +287,12 @@ mod tests {
     fn roundtrips_disabled_auto_check_updates() {
         let store = SessionsStore {
             auto_check_updates: false,
+            confirm_unsafe_dml: false,
             ..SessionsStore::default()
         };
         let json = serde_json::to_string(&store).expect("serialize sessions store");
         let parsed: SessionsStore = serde_json::from_str(&json).expect("deserialize sessions store");
         assert!(!parsed.auto_check_updates);
+        assert!(!parsed.confirm_unsafe_dml);
     }
 }

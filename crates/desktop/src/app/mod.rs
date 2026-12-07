@@ -129,6 +129,33 @@ pub(super) enum HistoryStatusFilter {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImpactCountStatus {
+    Checking { estimate: Option<u64> },
+    Exact(u64),
+    Estimate(u64),
+    Unavailable,
+}
+
+#[derive(Clone)]
+pub(super) struct FlaggedUnsafeDml {
+    pub stmt_index: usize,
+    pub kind: cottondata_sql::UnsafeDmlKind,
+    pub table: Option<String>,
+    pub sql: String,
+    pub impact: ImpactCountStatus,
+}
+
+#[derive(Clone)]
+pub(super) struct UnsafeDmlGuardState {
+    pub check_id: u64,
+    pub slot: ServerSlotId,
+    pub tab_id: u64,
+    pub statements: Vec<String>,
+    pub max_rows: u32,
+    pub flagged: Vec<FlaggedUnsafeDml>,
+}
+
 #[derive(Clone)]
 pub(super) enum PendingDiscardAction {
     CloseTab(usize),
@@ -201,6 +228,9 @@ pub struct CottonDataApp {
     last_bottom_tab: BottomDeckTab,
     was_window_focused: bool,
     explorer_filter: String,
+    schema_search_query: String,
+    schema_search_focus: bool,
+    tab_rename_state: Option<(u64, String, bool)>,
     show_system_schemas: bool,
     memory_budget: MemoryBudget,
     history: Vec<QueryHistoryItem>,
@@ -225,6 +255,7 @@ pub struct CottonDataApp {
     quick_switcher: QuickSwitcherState,
     sql_preview_modal: Option<(u64, String, Vec<String>)>,
     unsaved_guard_modal: Option<PendingDiscardAction>,
+    unsafe_dml_guard_modal: Option<UnsafeDmlGuardState>,
     after_save_action: Option<PendingDiscardAction>,
     editor_height: f32,
     toast_banner: Option<ToastBanner>,
@@ -239,6 +270,7 @@ pub struct CottonDataApp {
     closed_tabs: Vec<SessionTabState>,
     test_conn_seq: u64,
     export_seq: u64,
+    unsafe_dml_check_seq: u64,
     active_export: Option<ActiveStreamExport>,
 }
 
@@ -286,6 +318,9 @@ impl CottonDataApp {
             last_bottom_tab: BottomDeckTab::DataGrid,
             was_window_focused: false,
             explorer_filter: String::new(),
+            schema_search_query: String::new(),
+            schema_search_focus: false,
+            tab_rename_state: None,
             show_system_schemas,
             memory_budget: MemoryBudget::default(),
             history,
@@ -310,6 +345,7 @@ impl CottonDataApp {
             quick_switcher: QuickSwitcherState::default(),
             sql_preview_modal: None,
             unsaved_guard_modal: None,
+            unsafe_dml_guard_modal: None,
             after_save_action: None,
             editor_height: 220.0,
             toast_banner: None,
@@ -324,6 +360,7 @@ impl CottonDataApp {
             closed_tabs: Vec::new(),
             test_conn_seq: 0,
             export_seq: 0,
+            unsafe_dml_check_seq: 0,
             active_export: None,
         };
         app.restore_active_session(true);
@@ -395,6 +432,9 @@ impl CottonDataApp {
         }
         let removed = self.tabs.remove(idx);
         let removed_id = removed.id;
+        if self.tab_rename_state.as_ref().is_some_and(|(id, _, _)| *id == removed_id) {
+            self.tab_rename_state = None;
+        }
         let saved_state = removed.to_session_state(removed.slot.and_then(|s| self.server_id_for_slot(s)));
         drop(removed);
         self.closed_tabs.push(saved_state);
@@ -407,6 +447,66 @@ impl CottonDataApp {
             self.active_tab_idx = self.active_tab_idx.saturating_sub(1);
         }
         self.persist_sessions_now();
+    }
+
+    pub(super) fn duplicate_console_tab(&mut self, idx: usize) {
+        let Some(source) = self.tabs.get(idx) else {
+            return;
+        };
+        let slot = source.slot;
+        let sql = source.sql.clone();
+        let new_title = format!("{} (Copy)", source.title);
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = QueryTab::new_console(id, slot);
+        tab.title = new_title;
+        tab.sql = sql;
+        let insert_idx = (idx + 1).min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        self.active_tab_idx = insert_idx;
+        if let Some(s) = slot {
+            self.active_slot = Some(s);
+        }
+        self.persist_sessions_now();
+    }
+
+    pub(super) fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() || self.tabs.len() <= 1 {
+            return;
+        }
+        let keep_id = self.tabs[keep_idx].id;
+        let mut idx = self.tabs.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.tabs[idx].id == keep_id {
+                continue;
+            }
+            if self.tabs[idx].mutator.has_changes() {
+                self.activate_tab(idx);
+                self.unsaved_guard_modal = Some(PendingDiscardAction::CloseTab(idx));
+                return;
+            }
+            self.force_close_tab(idx);
+        }
+        if let Some(new_keep) = self.tabs.iter().position(|t| t.id == keep_id) {
+            self.activate_tab(new_keep);
+        }
+    }
+
+    pub(super) fn close_tabs_to_right(&mut self, anchor_idx: usize) {
+        if anchor_idx + 1 >= self.tabs.len() {
+            return;
+        }
+        while self.tabs.len() > anchor_idx + 1 {
+            let idx = self.tabs.len() - 1;
+            if self.tabs[idx].mutator.has_changes() {
+                self.activate_tab(idx);
+                self.unsaved_guard_modal = Some(PendingDiscardAction::CloseTab(idx));
+                return;
+            }
+            self.force_close_tab(idx);
+        }
+        self.activate_tab(anchor_idx.min(self.tabs.len().saturating_sub(1)));
     }
 
     pub(super) fn reopen_closed_tab(&mut self) {
@@ -602,6 +702,7 @@ impl CottonDataApp {
             || self.er_diagram.is_some()
             || self.sql_preview_modal.is_some()
             || self.unsaved_guard_modal.is_some()
+            || self.unsafe_dml_guard_modal.is_some()
             || self.tabs[self.active_tab_idx].diff_rows.is_some()
     }
 

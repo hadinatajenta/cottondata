@@ -3,10 +3,12 @@ use super::sessions::SessionModalState;
 use super::update_modal::UpdateStatus;
 use super::CottonDataApp;
 use crate::theme::{AppTheme, Palette, GUTTER};
-use crate::ui_kit::{card_frame, ghost_button, icon, icon_button, icon_text, pill, primary_button, toolbar_divider};
+use crate::ui_kit::{
+    card_frame, ghost_button, icon, icon_button, icon_text, pill, primary_button, toolbar_divider,
+};
 use crate::worker::SlotCmd;
 use cottondata_core::ServerSlotId;
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 
 const LABELED_TOOLBAR_MIN_WIDTH: f32 = 1480.0;
 const ADD_SERVER_LABEL_MIN_WIDTH: f32 = 1180.0;
@@ -293,23 +295,155 @@ impl CottonDataApp {
 
         let mut chosen_schema = current_schema.clone();
         let is_command_pending = self.slot_activity[slot_id.index()].is_session_command_pending;
-        ui.add_enabled_ui(!is_command_pending, |ui| {
-            egui::ComboBox::from_id_salt("active_schema_combo")
-                .truncate()
-                .selected_text(icon_text(
-                    icon::STACK,
-                    palette.icon_table,
-                    &current_schema,
-                    palette.text_primary,
-                    13.0,
-                ))
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for schema_name in &schema_names {
-                        ui.selectable_value(&mut chosen_schema, schema_name.clone(), schema_name);
+        let popup_id = ui.make_persistent_id("active_schema_picker_popup");
+        let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+
+        let btn_resp = ui
+            .add_enabled_ui(!is_command_pending, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(combo_w, 26.0), Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let visuals = ui.style().interact(&resp);
+                    let fill = if is_open {
+                        palette.bg_hover
+                    } else {
+                        visuals.weak_bg_fill
+                    };
+                    let stroke = if is_open {
+                        Stroke::new(1.0, palette.accent)
+                    } else {
+                        Stroke::new(1.0, palette.border)
+                    };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(6),
+                        fill,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let caret_w = 18.0;
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 8.0, rect.top()),
+                        egui::pos2((rect.right() - caret_w).max(rect.left() + 8.0), rect.bottom()),
+                    );
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(icon_text(
+                                    icon::STACK,
+                                    palette.icon_table,
+                                    &current_schema,
+                                    palette.text_primary,
+                                    13.0,
+                                ))
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        icon::CARET_DOWN,
+                        egui::FontId::proportional(10.0),
+                        palette.text_muted,
+                    );
+                }
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Switch active database / schema")
+            })
+            .inner;
+
+        if btn_resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+            self.schema_search_query.clear();
+            self.schema_search_focus = true;
+        }
+
+        let filtered = filter_schema_names(&schema_names, &self.schema_search_query);
+        egui::popup::popup_below_widget(
+            ui,
+            popup_id,
+            &btn_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(220.0);
+                ui.set_max_width(280.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::MAGNIFYING_GLASS).size(12.5).color(palette.text_muted));
+                    let is_search_empty = self.schema_search_query.is_empty();
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.schema_search_query)
+                            .id(popup_id.with("search"))
+                            .hint_text("Search database…")
+                            .desired_width(if is_search_empty { 184.0 } else { 156.0 }),
+                    );
+                    if self.schema_search_focus {
+                        search_resp.request_focus();
+                        self.schema_search_focus = false;
                     }
-                })
-        });
+                    if !is_search_empty
+                        && icon_button(ui, palette, icon::X, "Clear search").clicked()
+                    {
+                        self.schema_search_query.clear();
+                        search_resp.request_focus();
+                    }
+                    if search_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        ui.memory_mut(|m| m.close_popup());
+                    } else if search_resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !filtered.is_empty()
+                    {
+                        chosen_schema = filtered[0].clone();
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                });
+                ui.separator();
+                if filtered.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("No matching database")
+                            .size(12.0)
+                            .color(palette.text_muted),
+                    );
+                    ui.add_space(6.0);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("active_schema_scroll")
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for schema_name in &filtered {
+                                let is_selected = *schema_name == current_schema;
+                                let label = if is_selected {
+                                    icon_text(
+                                        icon::CHECK,
+                                        palette.accent,
+                                        schema_name,
+                                        palette.text_primary,
+                                        12.5,
+                                    )
+                                } else {
+                                    icon_text(
+                                        icon::STACK,
+                                        palette.text_muted,
+                                        schema_name,
+                                        palette.text_primary,
+                                        12.5,
+                                    )
+                                };
+                                let resp = ui.selectable_label(is_selected, label);
+                                if resp.clicked() {
+                                    chosen_schema = schema_name.clone();
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        });
+                }
+            },
+        );
+
         if chosen_schema != current_schema && chosen_schema != NO_SCHEMA_LABEL {
             self.send_session_command(slot_id, SlotCmd::SetSchema(chosen_schema));
         }
@@ -354,5 +488,44 @@ fn render_titlebar_drag_region(ui: &mut egui::Ui, height: f32) {
             .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
     } else if drag_response.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+}
+
+fn filter_schema_names(names: &[String], query: &str) -> Vec<String> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return names.to_vec();
+    }
+    let mut prefix_matches = Vec::new();
+    let mut substring_matches = Vec::new();
+    for name in names {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&needle) {
+            prefix_matches.push(name.clone());
+        } else if lower.contains(&needle) {
+            substring_matches.push(name.clone());
+        }
+    }
+    prefix_matches.extend(substring_matches);
+    prefix_matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_schema_names;
+
+    #[test]
+    fn filters_schemas_with_prefix_matches_first() {
+        let schemas = vec![
+            "merchant_risk_profile".into(),
+            "mms".into(),
+            "mms_dev".into(),
+            "app_mms_core".into(),
+        ];
+        assert_eq!(
+            filter_schema_names(&schemas, "mms"),
+            vec!["mms", "mms_dev", "app_mms_core"]
+        );
+        assert_eq!(filter_schema_names(&schemas, ""), schemas);
     }
 }
